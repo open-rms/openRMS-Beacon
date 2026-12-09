@@ -46,6 +46,12 @@ openRMS-Watch `src/keys.rs`: `POST /api/v1/keys/renew`, 30 days ahead).
 ```
 
 ## Detection (v0.2)
+**Do not connect to a port a gateway program may be using.** VARA's host port accepts ONE client, so
+a probe on 8300/8301 could refuse or disturb the sysop's own Pat/BPQ/gateway connection. Prefer
+"is something listening" checks that open no connection (Linux `/proc/net/tcp`, Windows
+`GetExtendedTcpTable`, macOS `lsof`/`netstat`), plus the process-name check. Connect probes only
+for ports that tolerate several clients (e.g. a KISS TCP port the sysop marks as shareable) and
+never send commands. The rest of this section was drafted before that caveat: re-read it that way.
 Read-only TCP connect, 1 s timeout, never send PTT/CONNECT. VARA-family (VARA HF/FM, Mercury,
 XARA, Data2G, Aether via Trimode, ION HF, VardeFM) share the VARA host on 8300 (control) and 8301
 (data); send `VERSION\r` on 8300 at most. KISS modem73 on 8001; XARA/Aether KISS on 8100; ARDOP
