@@ -1,0 +1,38 @@
+# openrms-beacon as a system service (logs go to journald: journalctl -u openrms-beacon).
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin openrms-beacon
+#   sudo install -m 755 openrms-beacon /usr/local/bin/
+#   sudo install -d -m 750 -o root -g openrms-beacon /etc/openrms-beacon
+#   sudo install -m 640 -o root -g openrms-beacon beacon.example.toml /etc/openrms-beacon/beacon.toml
+#   sudoedit /etc/openrms-beacon/key   (paste the ormk_ key, one line)
+#   sudo chown openrms-beacon /etc/openrms-beacon/key && sudo chmod 600 /etc/openrms-beacon/key
+#   sudo -u openrms-beacon openrms-beacon --config /etc/openrms-beacon/beacon.toml check
+#   sudo install -m 644 openrms-beacon.service /etc/systemd/system/ && sudo systemctl enable --now openrms-beacon
+[Unit]
+Description=openRMS Beacon (gateway heartbeats to openRMS Atlas)
+Documentation=https://github.com/open-rms/openRMS-Beacon
+Wants=network-online.target
+After=network-online.target rigctld.service
+
+[Service]
+Type=simple
+User=openrms-beacon
+Group=openrms-beacon
+ExecStart=/usr/local/bin/openrms-beacon --config /etc/openrms-beacon/beacon.toml run
+Restart=on-failure
+RestartSec=60
+# Hardening. PrivateDevices also makes sure no serial port can be opened.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

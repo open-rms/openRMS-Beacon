@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  openrms-beacon as a per-user LaunchAgent (runs while you are logged in, like VARA and rigctld).
+  launchd does not expand ~: replace YOURNAME below with your macOS user name, then
+    mkdir -p ~/Library/Logs/openrms-beacon
+    cp dev.openrms.beacon.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.openrms.beacon.plist
+  Config and key: ~/Library/Application Support/openrms-beacon/ (beacon.toml, key with chmod 600).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.openrms.beacon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/openrms-beacon</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOURNAME/Library/Logs/openrms-beacon/beacon.log</string>
+</dict>
+</plist>
