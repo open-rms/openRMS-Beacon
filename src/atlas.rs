@@ -142,6 +142,8 @@ pub fn find_node(gws: &[Gateway], callsign: &str) -> Result<Gateway, String> {
 
 pub const MIN_GAP: Duration = Duration::from_secs(20);
 pub const HOURLY_CAP: usize = 90;
+/// Change-triggered beats per hour, at most (coordinator 2026-12-09).
+pub const CHANGE_CAP: usize = 60;
 const HOUR: Duration = Duration::from_secs(3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(1800);
 
@@ -153,13 +155,17 @@ pub enum Outcome {
 
 /// When to send a heartbeat: every `every`, plus on a change (at least MIN_GAP apart), never more
 /// than HOURLY_CAP per hour, nothing before a 429's Retry-After, and doubling waits after errors.
-/// Every attempt counts, failed or not.
+/// Change beats get at most `change_cap()` of the hour, so periodic beats always get through
+/// (a scanning rig can't starve them). Every attempt counts, failed or not.
 pub struct Limiter {
     every: Duration,
-    sent: VecDeque<Instant>,
+    /// Attempts in the last hour; true for change-triggered ones.
+    sent: VecDeque<(Instant, bool)>,
     last: Option<Instant>,
     not_before: Option<Instant>,
     failures: u32,
+    /// What the last `due` that returned true was for, so `record` can count it.
+    due_for_change: bool,
 }
 
 impl Limiter {
@@ -170,28 +176,47 @@ impl Limiter {
             last: None,
             not_before: None,
             failures: 0,
+            due_for_change: false,
         }
+    }
+
+    /// Periodic beats are at least `every` apart, so at most 3600/every an hour; the rest of
+    /// HOURLY_CAP (and never more than 60) may go to change beats.
+    fn change_cap(&self) -> usize {
+        let periodic = (HOUR.as_secs() / self.every.as_secs().max(1)) as usize;
+        CHANGE_CAP.min(HOURLY_CAP.saturating_sub(periodic))
     }
 
     pub fn due(&mut self, now: Instant, changed: bool) -> bool {
         while self
             .sent
             .front()
-            .is_some_and(|t| now.duration_since(*t) >= HOUR)
+            .is_some_and(|(t, _)| now.duration_since(*t) >= HOUR)
         {
             self.sent.pop_front();
         }
         if self.sent.len() >= HOURLY_CAP || self.not_before.is_some_and(|t| now < t) {
             return false;
         }
-        let Some(last) = self.last else { return true };
+        let Some(last) = self.last else {
+            self.due_for_change = false;
+            return true;
+        };
         let since = now.duration_since(last);
         let wait = (self.every * 2u32.pow(self.failures)).min(MAX_BACKOFF.max(self.every));
-        since >= wait || (changed && self.failures == 0 && since >= MIN_GAP)
+        if since >= wait {
+            self.due_for_change = false;
+            return true;
+        }
+        let changes = self.sent.iter().filter(|(_, c)| *c).count();
+        self.due_for_change =
+            changed && self.failures == 0 && since >= MIN_GAP && changes < self.change_cap();
+        self.due_for_change
     }
 
     pub fn record(&mut self, now: Instant, outcome: Outcome) {
-        self.sent.push_back(now);
+        self.sent.push_back((now, self.due_for_change));
+        self.due_for_change = false;
         self.last = Some(now);
         match outcome {
             Outcome::Ok => self.failures = 0,
@@ -221,20 +246,46 @@ mod tests {
         assert!(l.due(t0 + s(120), false));
     }
 
+    /// A rig whose frequency changes on every 5 s poll, for two hours: change beats stay within
+    /// their share, the hourly total within the cap, and periodic beats never stop.
     #[test]
-    fn hourly_cap() {
-        let t0 = Instant::now();
-        let mut l = Limiter::new(s(60));
-        let mut sent = 0;
-        for i in 0..3600 / 20 {
-            let t = t0 + s(i * 20);
-            if l.due(t, true) {
-                l.record(t, Outcome::Ok);
-                sent += 1;
+    fn scanning_rig_cannot_starve_periodic_beats() {
+        for every in [60, 120, 300] {
+            let t0 = Instant::now();
+            let mut l = Limiter::new(s(every));
+            let cap = l.change_cap();
+            let mut beats: Vec<(u64, bool)> = Vec::new();
+            for i in 0..7200 / 5 {
+                let t = i * 5;
+                if l.due(t0 + s(t), true) {
+                    beats.push((t, l.due_for_change));
+                    l.record(t0 + s(t), Outcome::Ok);
+                }
             }
+            for start in (0..3600).step_by(60) {
+                let hour: Vec<_> = beats
+                    .iter()
+                    .filter(|(t, _)| (start..start + 3600).contains(t))
+                    .collect();
+                assert!(
+                    hour.len() <= HOURLY_CAP,
+                    "every {every}: {} in an hour",
+                    hour.len()
+                );
+                assert!(hour.iter().filter(|(_, c)| *c).count() <= cap.min(CHANGE_CAP));
+            }
+            let first_hour = beats.iter().filter(|(t, c)| *c && *t < 3600).count();
+            assert_eq!(
+                first_hour, cap,
+                "every {every}: the scan uses its whole change share"
+            );
+            assert!(
+                beats.windows(2).all(|w| w[1].0 - w[0].0 <= every),
+                "every {every}: a periodic beat was skipped"
+            );
         }
-        assert_eq!(sent, HOURLY_CAP);
-        assert!(l.due(t0 + s(3600), false), "the window slides");
+        assert_eq!(Limiter::new(s(120)).change_cap(), 60);
+        assert_eq!(Limiter::new(s(60)).change_cap(), 30);
     }
 
     #[test]

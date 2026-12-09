@@ -12,7 +12,8 @@ Design and milestones: `docs/PLAN.md`.
 ## What it sends
 
 A heartbeat (`POST /api/v1/gateways/{id}/heartbeat`) every 120 s, plus one when the dial
-frequency changes (at least 20 s apart, at most 90 an hour). Each heartbeat holds only:
+frequency changes (at least 20 s apart). Change beats get at most 60 an hour, so the periodic ones
+always get through; the total stays within 90 an hour. Each heartbeat holds only:
 
 - `software`: `openrms-beacon <version>`
 - `currentModem`: from your configured channels (see `beacon.example.toml`)
