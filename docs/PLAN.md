@@ -25,7 +25,8 @@ openRMS-Watch `src/keys.rs`: `POST /api/v1/keys/renew`, 30 days ahead).
 - **Never key the radio.** rigctld client allowlist: `f` and `m` only (use the `+` extended form).
   A unit test asserts nothing else can be written to the socket. No serial ports opened.
 - **Rate**: Atlas allows 120 heartbeats/hour per key. Poll rigctld every 5 s locally; send a
-  heartbeat every 120 s plus one on a frequency change (min 20 s apart, cap 90/h). Honour 429
+  heartbeat every 120 s plus one on a frequency change (min 20 s apart, at most 60/h
+  so periodic beats always get through; cap 90/h). Honour 429
   `Retry-After`; no retry loops. Never send a heartbeat that omits the frequency when it is known
   (a beat without a frequency stores null).
 - **Opt-in privacy**: live frequency and busy state are public. `report_frequency`,
@@ -60,7 +61,9 @@ Single binary crate, blocking std (no tokio), `ureq` with rustls (no OpenSSL), `
 trivial. `openrms-auth` from openRMS-Libs only from v0.2 (git dep pinned by rev; Libs is
 unpublished, org URL: use github.com/open-rms).
 
-Targets (CI on tag `v*`, GitHub Actions; no C deps): linux musl x86_64, aarch64, armv7
+Targets (CI on tag `v*`, GitHub Actions). The only C is `ring` (rustls's crypto), which
+windows-latest MSVC and `cargo zigbuild` build fine; the Windows compile was not verified locally
+(no MSVC/mingw toolchain on the dev box). Targets: linux musl x86_64, aarch64, armv7
 (`cargo zigbuild` or `cross`), armv6 and riscv64gc best effort; windows msvc x86_64 (static CRT)
 and aarch64 (build-only); macOS aarch64 and x86_64. `cargo test` natively on Linux, Windows, macOS.
 Release assets: `openrms-beacon-<ver>-<os>-<arch>.tar.gz` / `.zip` (binary, LICENSE, README,

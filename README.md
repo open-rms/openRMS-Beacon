@@ -43,7 +43,8 @@ Download the archive for your system from the GitHub release, check it against
 - **Windows**: SmartScreen may say "Windows protected your PC": **More info → Run anyway**.
   See `packaging/windows/README.md`.
 
-Or build it: `cargo build --release` (Rust stable plus a C compiler, which rustls's `ring` crypto needs).
+Or build it: `cargo build --release` (Rust stable plus a C compiler: rustls uses `ring`, which has
+some C; the release builds use MSVC on Windows and `cargo zigbuild` for Linux).
 
 ## Key
 
