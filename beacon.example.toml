@@ -16,7 +16,7 @@ poll_s = 5
 heartbeat_s = 120           # at least 60
 # Privacy: the live frequency and busy state are PUBLIC on Atlas. Both are off unless you opt in.
 report_frequency = false
-report_busy = false         # accepted, but v0.1 cannot observe busy and never sends it
+report_busy = false         # accepted, not yet sent (v0.1 cannot observe busy)
 
 [[node]]
 callsign = "N0CALL-10"
