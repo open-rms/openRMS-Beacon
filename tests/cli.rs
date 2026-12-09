@@ -214,6 +214,7 @@ fn login_saves_a_private_key_and_prints_no_secrets() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)] // the control socket is Unix-only for now
 #[test]
 fn control_commands_against_a_running_beacon() {
     let (atlas, rig) = (

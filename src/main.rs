@@ -1,6 +1,10 @@
 //! openrms-beacon: tells openRMS Atlas what an RMS gateway is doing (heartbeats), reading the
 //! dial frequency from rigctld read-only. Design: docs/PLAN.md.
 
+// shortcut: the control socket (and what only it uses) is Unix-only until the Windows control phase;
+// Linux clippy still catches real dead code. Drop this when Windows gets its socket.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 macro_rules! log {
     ($($t:tt)*) => { crate::log_line(format!("{} {}", crate::utc_now(), format_args!($($t)*))) };
 }
