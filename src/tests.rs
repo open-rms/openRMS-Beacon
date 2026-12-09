@@ -173,3 +173,39 @@ fn utc_format() {
     assert_eq!(utc(1_700_000_000), "2023-11-14T22:13:20Z");
     assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
 }
+
+/// Detection with a real listener on this machine: `detected` rides every heartbeat when opted
+/// in, is absent otherwise, and never causes an extra beat.
+#[cfg(target_os = "linux")]
+#[test]
+fn detected_rides_heartbeats_only_when_opted_in() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let channels = format!(
+        "[[node.channel]]\nmodem = \"vara-hf\"\nhost = \"127.0.0.1:{port}\"\n\
+         [[node.channel]]\nmodem = \"ardop\"\nhost = \"127.0.0.1:1\"\n\
+         [[node.channel]]\nmodem = \"modem73\"\nhost = \"192.0.2.1:8001\"\n"
+    );
+    for report in [true, false] {
+        let atlas = MockAtlas::start("{}");
+        let toml = format!(
+            "[atlas]\nurl = \"{}\"\n[beacon]\nreport_detected = {report}\n[detect]\nenabled = true\ninterval_s = 10\n\
+             [[node]]\ncallsign = \"N0CALL-10\"\nid = \"{GW_ID}\"\n{channels}",
+            atlas.url
+        );
+        let cfg = Config::parse(&toml).unwrap();
+        let mut b = Beacon::new(cfg, Client::new(&atlas.url, KEY.into()), GW_ID.into());
+        let t0 = Instant::now();
+        b.tick(t0);
+        b.tick(t0 + s(10)); // a new detection, same result: no beat
+        b.tick(t0 + s(120));
+        let beats = atlas.beats();
+        assert_eq!(beats.len(), 2);
+        let want = json!([{"modem": "vara-hf", "confirmed": true}, {"modem": "ardop", "confirmed": false}]);
+        for beat in &beats {
+            assert_eq!(body(beat).get("detected"), report.then_some(&want));
+        }
+    }
+    l.set_nonblocking(true).unwrap();
+    assert!(l.accept().is_err(), "nothing connected to the modem port");
+}

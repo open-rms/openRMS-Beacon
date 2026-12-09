@@ -8,8 +8,14 @@ repository = "https://github.com/open-rms/openRMS-Beacon"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.22" # already in the tree via ureq
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 toml = "1.2.3"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[features]
+# Process-name check for [detect] processes (log only). Off by default and in release builds.
+procs = ["dep:sysinfo"]

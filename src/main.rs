@@ -7,6 +7,7 @@ macro_rules! log {
 
 mod atlas;
 mod config;
+mod detect;
 mod rig;
 
 use anyhow::{Result, bail};
@@ -66,6 +67,11 @@ struct Beacon {
     rig_error: Option<String>,
     /// Frequency carried by the last accepted heartbeat (change detection).
     sent_freq: Option<u64>,
+    last_detect: Option<Instant>,
+    /// The last detection's log lines (logged again only when they change).
+    detect_lines: Vec<String>,
+    /// `detected` for heartbeats; None when not reported.
+    detected: Option<Vec<Value>>,
 }
 
 impl Beacon {
@@ -80,10 +86,62 @@ impl Beacon {
             freq: None,
             rig_error: None,
             sent_freq: None,
+            last_detect: None,
+            detect_lines: Vec::new(),
+            detected: None,
+        }
+    }
+
+    /// Ask the OS which local ports listen (no connection to any), log changes, and keep
+    /// `detected` for the next heartbeats. Never triggers a heartbeat itself.
+    fn detect(&mut self, now: Instant) {
+        let d = &self.cfg.detect;
+        if !d.enabled
+            || self
+                .last_detect
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(d.interval_s))
+        {
+            return;
+        }
+        self.last_detect = Some(now);
+        let mut lines = match detect::listening_ports() {
+            Ok(ports) => {
+                let r = detect::assess(&self.cfg.node[0].channel, &ports);
+                self.detected = self
+                    .cfg
+                    .beacon
+                    .report_detected
+                    .then(|| detect::detected(&r));
+                detect::describe(&r)
+            }
+            Err(e) => {
+                self.detected = None;
+                vec![format!("detect: can't list listening ports: {e}")]
+            }
+        };
+        #[cfg(feature = "procs")]
+        if d.processes {
+            let mut seen: Vec<&str> = detect::running_modems().into_iter().collect();
+            seen.sort_unstable();
+            lines.push(format!(
+                "detect: modem processes seen: {}",
+                if seen.is_empty() {
+                    "none".into()
+                } else {
+                    seen.join(", ")
+                }
+            ));
+        }
+        if lines != self.detect_lines {
+            for l in &lines {
+                log!("{l}");
+            }
+            self.detect_lines = std::mem::take(&mut lines);
         }
     }
 
     fn tick(&mut self, now: Instant) {
+        self.detect(now);
         let report = self.cfg.beacon.report_frequency;
         let poll_every = Duration::from_secs(self.cfg.rig.poll_s);
         // With report_frequency off nothing needs the frequency, so rigctld is never asked.
@@ -123,7 +181,7 @@ impl Beacon {
         if !self.limiter.due(now, changed) {
             return;
         }
-        let body = heartbeat_body(&self.cfg.node[0], report, freq);
+        let body = heartbeat_body(&self.cfg.node[0], report, freq, self.detected.as_deref());
         let outcome = match self.client.heartbeat(&self.id, &body) {
             Ok(warnings) => {
                 self.sent_freq = freq;
@@ -148,7 +206,12 @@ impl Beacon {
 }
 
 /// The one place a heartbeat body is built. Fields that are off are left out, never sent empty.
-fn heartbeat_body(node: &Node, report_frequency: bool, freq: Option<u64>) -> Value {
+fn heartbeat_body(
+    node: &Node,
+    report_frequency: bool,
+    freq: Option<u64>,
+    detected: Option<&[Value]>,
+) -> Value {
     let freq = freq.filter(|_| report_frequency);
     let mut m = Map::new();
     if let Some(f) = freq {
@@ -157,7 +220,10 @@ fn heartbeat_body(node: &Node, report_frequency: bool, freq: Option<u64>) -> Val
     if let Some(modem) = current_modem(node, freq) {
         m.insert("currentModem".into(), json!(modem));
     }
-    // busy: v0.1 has no way to observe it (detection is v0.2), so it is never sent.
+    // busy: there is no way to observe it yet, so it is never sent.
+    if let Some(d) = detected {
+        m.insert("detected".into(), json!(d));
+    }
     m.insert("software".into(), json!(atlas::SOFTWARE));
     Value::Object(m)
 }
@@ -185,7 +251,8 @@ fn current_modem(node: &Node, freq: Option<u64>) -> Option<&str> {
 fn load(cli: Option<PathBuf>) -> Result<(Config, Client, String)> {
     let path = config::find(cli)?;
     let cfg = Config::load(&path)?;
-    let (key, from) = config::read_key(&path, &cfg.atlas.key_file)?;
+    let (key, key_file) = config::read_key(&path, &cfg.atlas.key_file)?;
+    let from = key_file.map_or("ORMK_KEY".into(), |p| p.display().to_string());
     let client = Client::new(cfg.atlas_url(), key);
     Ok((
         cfg,
@@ -204,12 +271,23 @@ fn run(cli: Option<PathBuf>) -> Result<()> {
     if cfg.beacon.report_busy {
         log!("report_busy is set, but this version cannot observe busy; it is not sent");
     }
+    if cfg.beacon.report_detected && !cfg.detect.enabled {
+        log!("report_detected is set, but [detect] enabled is off; nothing is detected or sent");
+    }
+    if cfg.detect.processes && !cfg!(feature = "procs") {
+        log!("[detect] processes needs a build with --features procs; ignored");
+    }
     log!(
-        "reporting: frequency {}",
+        "reporting: frequency {}, detected modems {}",
         if cfg.beacon.report_frequency {
             format!("on (rigctld {})", cfg.rig.rigctld)
         } else {
             "off".into()
+        },
+        if cfg.beacon.report_detected && cfg.detect.enabled {
+            "on"
+        } else {
+            "off"
         }
     );
     let id = resolve_id(&cfg, &client)?;

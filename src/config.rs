@@ -34,6 +34,7 @@ pub struct Config {
     pub atlas: Atlas,
     pub rig: Rig,
     pub beacon: Beacon,
+    pub detect: Detect,
     pub node: Vec<Node>,
 }
 
@@ -42,6 +43,8 @@ pub struct Config {
 pub struct Atlas {
     pub url: String,
     pub key_file: String,
+    /// openRMS Accounts: `login` and key renewal (identity.md §1: configuration, never a constant).
+    pub issuer: String,
 }
 
 impl Default for Atlas {
@@ -49,6 +52,7 @@ impl Default for Atlas {
         Atlas {
             url: "https://atlas.openrms.dev".into(),
             key_file: "key".into(),
+            issuer: "https://auth.openrms.dev".into(),
         }
     }
 }
@@ -75,6 +79,8 @@ pub struct Beacon {
     pub heartbeat_s: u64,
     pub report_frequency: bool,
     pub report_busy: bool,
+    /// Send `detected` (needs `[detect] enabled`).
+    pub report_detected: bool,
 }
 
 impl Default for Beacon {
@@ -83,6 +89,26 @@ impl Default for Beacon {
             heartbeat_s: 120,
             report_frequency: false,
             report_busy: false,
+            report_detected: false,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Detect {
+    pub enabled: bool,
+    pub interval_s: u64,
+    /// Process-name check (build feature `procs`); log only.
+    pub processes: bool,
+}
+
+impl Default for Detect {
+    fn default() -> Self {
+        Detect {
+            enabled: false,
+            interval_s: 60,
+            processes: false,
         }
     }
 }
@@ -97,11 +123,13 @@ pub struct Node {
     pub channel: Vec<Channel>,
 }
 
-/// Only the fields v0.1 uses; the rest (variant, service_code, host) are accepted and ignored.
+/// Only the fields the beacon uses; the rest (variant, service_code) are accepted and ignored.
 #[derive(Debug, Deserialize, Default)]
 pub struct Channel {
     pub modem: String,
     pub frequency_hz: Option<u64>,
+    /// The modem's TCP host:port, for detection (default: the modem's usual port on this machine).
+    pub host: Option<String>,
 }
 
 impl Config {
@@ -151,6 +179,14 @@ impl Config {
                     MODEMS.join(", ")
                 );
             }
+            if let Some(h) = &c.host
+                && host_port(h).is_none()
+            {
+                bail!("channel host {h:?} must be host:port");
+            }
+        }
+        if !(10..=3600).contains(&self.detect.interval_s) {
+            bail!("[detect] interval_s must be 10 to 3600");
         }
         if self.beacon.heartbeat_s < 60 {
             bail!("heartbeat_s must be at least 60 (Atlas allows 120 heartbeats/hour per key)");
@@ -159,7 +195,8 @@ impl Config {
         if !(1..=60).contains(&self.rig.poll_s) {
             bail!("poll_s must be 1 to 60");
         }
-        check_url(&self.atlas.url)
+        check_url("atlas url", &self.atlas.url)?;
+        check_url("atlas issuer", &self.atlas.issuer)
     }
 
     pub fn atlas_url(&self) -> &str {
@@ -167,8 +204,16 @@ impl Config {
     }
 }
 
+/// `host:port` (IPv6 as `[::1]:8300`) split into host and port.
+pub fn host_port(s: &str) -> Option<(&str, u16)> {
+    let (h, p) = s.trim().rsplit_once(':')?;
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    (!h.is_empty()).then_some(())?;
+    Some((h, p.parse().ok()?))
+}
+
 /// https, or http only to this machine (tests, local dev): the key must not cross a network in clear.
-fn check_url(url: &str) -> Result<()> {
+fn check_url(what: &str, url: &str) -> Result<()> {
     if url.starts_with("https://") {
         return Ok(());
     }
@@ -179,7 +224,7 @@ fn check_url(url: &str) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("atlas url must be https:// (http:// only to localhost), got {url:?}")
+    bail!("{what} must be https:// (http:// only to localhost), got {url:?}")
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -236,26 +281,33 @@ fn default_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// `ORMK_KEY` wins over `key_file`. Returns the key and where it came from (for logs; never the key).
-pub fn read_key(config_path: &Path, key_file: &str) -> Result<(String, String)> {
+/// The key file's path: `key_file` relative to the config file's directory.
+pub fn key_path(config_path: &Path, key_file: &str) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(key_file)
+}
+
+/// `ORMK_KEY` wins over `key_file`. Returns the key and the file it came from (None: the env var).
+pub fn read_key(config_path: &Path, key_file: &str) -> Result<(String, Option<PathBuf>)> {
     if let Some(k) = std::env::var("ORMK_KEY")
         .ok()
         .filter(|k| !k.trim().is_empty())
     {
-        return Ok((check_key(&k)?, "ORMK_KEY".into()));
+        return Ok((check_key(&k)?, None));
     }
-    let dir = config_path.parent().unwrap_or(Path::new("."));
-    let path = dir.join(key_file);
+    let path = key_path(config_path, key_file);
     check_private(&path)?;
     let k = std::fs::read_to_string(&path)
         .with_context(|| format!("reading key file {}", path.display()))?;
     Ok((
         check_key(&k).with_context(|| format!("in {}", path.display()))?,
-        path.display().to_string(),
+        Some(path),
     ))
 }
 
-fn check_key(k: &str) -> Result<String> {
+pub fn check_key(k: &str) -> Result<String> {
     let k = k.trim();
     if !k.starts_with(KEY_PREFIX) || k.contains(char::is_whitespace) {
         bail!("not an openRMS API key (expected one line starting with {KEY_PREFIX})");
@@ -301,8 +353,21 @@ mod tests {
         assert_eq!(c.rig.rigctld, "127.0.0.1:4532");
         assert_eq!(c.rig.poll_s, 5);
         assert_eq!(c.beacon.heartbeat_s, 120);
-        assert!(!c.beacon.report_frequency && !c.beacon.report_busy);
+        assert!(!c.beacon.report_frequency && !c.beacon.report_busy && !c.beacon.report_detected);
+        assert!(!c.detect.enabled && !c.detect.processes);
+        assert_eq!(c.detect.interval_s, 60);
+        assert_eq!(c.atlas.issuer, "https://auth.openrms.dev");
         assert_eq!(c.node[0].id, "");
+    }
+
+    #[test]
+    fn host_ports() {
+        assert_eq!(host_port("127.0.0.1:8300"), Some(("127.0.0.1", 8300)));
+        assert_eq!(host_port("[::1]:8515"), Some(("::1", 8515)));
+        assert_eq!(host_port("radio-pc:8100"), Some(("radio-pc", 8100)));
+        for bad in ["8300", ":8300", "host:", "host:99999", "host:x"] {
+            assert_eq!(host_port(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -327,6 +392,9 @@ mod tests {
             "[rig]\npoll_s = 61\n[[node]]\ncallsign = \"A\"\n",
             "[atlas]\nurl = \"http://atlas.example\"\n[[node]]\ncallsign = \"A\"\n",
             "[[node]]\ncallsign = \"A\"\n[[node.channel]]\nmodem = \"vara\"\n",
+            "[[node]]\ncallsign = \"A\"\n[[node.channel]]\nmodem = \"vara-hf\"\nhost = \"8300\"\n",
+            "[detect]\ninterval_s = 1\n[[node]]\ncallsign = \"A\"\n",
+            "[atlas]\nissuer = \"http://auth.example\"\n[[node]]\ncallsign = \"A\"\n",
         ];
         for b in bad {
             assert!(Config::parse(b).is_err(), "should reject: {b:?}");
