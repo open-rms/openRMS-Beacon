@@ -1,0 +1,15 @@
+[package]
+name = "openrms-beacon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Sysop-side agent that heartbeats an RMS gateway's live state to openRMS Atlas"
+repository = "https://github.com/open-rms/openRMS-Beacon"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
