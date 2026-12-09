@@ -94,6 +94,68 @@ only while the sysop is logged in), WinSW XML in `packaging/` as the alternative
 Windows service mode unless asked. Key storage: a file with tight permissions everywhere; no
 `keyring` crate in v0.1.
 
+## Daemon, control and install (phase 1, 2026-12-09)
+Decisions (coordinator, user-confirmed): one shipped binary `openrms-beacon`. Cargo feature `gui`
+adds a tray and an egui window to the same binary (`tray` and `gui` subcommands exist only in that
+build); the default build is daemon + CLI (+ TUI later), never pulls GUI crates, and must build and
+test on rustc 1.85.1. "Start on boot" is the daemon/service; "start the tray at login" is
+separate. Windows gets a real Windows Service in a later phase. The daemon may rewrite its own
+config atomically. One daemon may serve several nodes (state is per node; config still allows one
+`[[node]]` until the 120/h per-key heartbeat budget is shared between nodes).
+
+**Control socket** (done, `src/ipc.rs`): newline-delimited JSON, request
+`{"id","method","params"}`, response `{"id","ok":true,"result"}` / `{"id","ok":false,"error"}`.
+Unix socket `$RUNTIME_DIRECTORY/ctl.sock` (systemd: `/run/openrms-beacon/ctl.sock`, group
+`openrms-beacon`, 0660) or `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`; `OPENRMS_BEACON_SOCKET`
+overrides. Windows: loopback TCP plus a token file, stub only. Methods: `status`, `config.get`
+(file text; the key is never in it), `config.set` (`{set:{dotted:value}}` or `{toml}`; validated;
+refuses `atlas.url`, `atlas.issuer`, `atlas.key_file`; atomic with `.bak`; then reload), `reload`
+(keeps each unchanged node's limiter: no burst), `logs.tail {n}`, `check`, `state.get`,
+`state.set {state: maintenance|offline, note?, until?}`, `state.clear`; state methods take an
+optional `node` (callsign or index, default the first). CLI: `status [--json]`,
+`status down|offline|ok [--note --until --node]`, `logs -n`, `reload`, `config get|set`; exit 3
+when no daemon answers.
+
+**Headless installer** (phase 1b, designed here, not built yet). Always available, with or without
+the GUI, for ssh/Ansible:
+
+```
+openrms-beacon service install --yes [--user] [--config <file>]
+    [--callsign X --atlas-url U --rigctld host:port]
+    [--key-file F | --key-from-env ORMK_KEY]
+    [--no-start] [--enable | --no-enable] [--no-gui-autostart] [--dry-run] [--json]
+openrms-beacon service uninstall --yes [--user] [--purge] [--dry-run] [--json]
+openrms-beacon service status [--json]
+```
+
+- No prompt when `--yes` is given; without it and without a TTY it refuses (exit 2) rather than
+  hang. `--dry-run` prints every step (files, users, units, commands) and changes nothing.
+- System mode (default, root): user/group `openrms-beacon`, `/etc/openrms-beacon/beacon.toml`
+  (owned by the service user, 0640), key in `/var/lib/openrms-beacon/key` (0600), the systemd
+  unit from `packaging/systemd` (embedded in the binary), `systemctl enable --now` unless
+  `--no-enable` / `--no-start`. `--user`: `~/.config/openrms-beacon/`, a systemd user unit,
+  `loginctl enable-linger` hint. Windows (later): the Windows Service; Task Scheduler for `--user`.
+- Config: an existing `--config` file is copied in; otherwise one is generated from the flags
+  (`--callsign` required). Existing config is never overwritten unless flags change it, and then
+  through the same validated atomic write with `.bak`.
+- Key: `--key-file F` copies a pre-minted key (checked: `ormk_`, one line) to the key path, 0600,
+  atomically; `--key-from-env VAR` reads it from the environment (never from argv, which `ps`
+  shows). No key flag: the install still succeeds and reports `"key": "missing"`; run
+  `openrms-beacon login` (interactive device flow; `--no-browser` only prints the code and URL).
+- Idempotent: a re-run with the same flags changes nothing and says so (`"changed": false`).
+- Exit codes: 0 done (or nothing to do), 1 failed, 2 refused (needs `--yes`, root, or a missing
+  required flag), 3 installed but not running (`--no-start`, or start failed: see `journalctl`).
+- `--json`: one object `{"ok","changed","steps":[{"action","path","changed"}],"service":{...},
+  "key":"present|missing","errors":[]}`; never contains the key.
+- `uninstall` stops and disables the unit and removes it and the binary's unit files; `--purge`
+  also removes config, key and the user. Re-running is safe.
+- `install.sh` (POSIX sh, curl or wget): detects OS/arch, downloads
+  `openrms-beacon-<ver>-<os>-<arch>.tar.gz` and `sha256sums.txt` from the GitHub release (pinned
+  `--version`, default latest), verifies the checksum (`sha256sum` or `shasum -a 256`; mismatch is
+  fatal), installs the binary to `/usr/local/bin` (or `~/.local/bin` with `--user`), then runs
+  `openrms-beacon service install` with the remaining flags passed through. `install.ps1`: the
+  same for Windows once the Windows Service exists (stub with the plan until then).
+
 ## Milestones
 - **v0.1**: config + pasted key, rigctld `f` poll, heartbeat (frequency, modem, busy, software),
   node id lookup, `check` subcommand (validates config, key, rigctld, Atlas reachability without

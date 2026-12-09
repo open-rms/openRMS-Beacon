@@ -143,6 +143,33 @@ openrms-beacon run     # foreground; logs to stderr; renews the key when due
 errors (doubling, up to 30 min), and keeps the last good frequency for 5 minutes if rigctld stops
 answering, then sends heartbeats without it.
 
+## Control a running beacon
+
+`run` listens on a local control socket (Linux; Windows comes later):
+`/run/openrms-beacon/ctl.sock` for the systemd service (members of the `openrms-beacon` group may
+use it), else `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`. `OPENRMS_BEACON_SOCKET` overrides.
+
+```
+openrms-beacon status                 # last heartbeat per node, key expiry, rigctld, detection
+openrms-beacon status --json          # the same, as JSON
+openrms-beacon logs -n 100            # recent log lines
+openrms-beacon reload                 # re-read beacon.toml and the key file
+openrms-beacon config get
+openrms-beacon config set beacon.report_frequency true   # validated, saved atomically, reloaded
+openrms-beacon status down --note "PA replacement" --until 3d   # declared on Atlas
+openrms-beacon status offline         # off the air
+openrms-beacon status ok              # back on the air (clears the declared state)
+```
+
+`config set` keeps the old file as `beacon.toml.bak` and does not keep comments. It refuses
+`atlas.url`, `atlas.issuer` and `atlas.key_file`: where the key is sent can only be changed by
+editing the file. A reload keeps each node's heartbeat history, so it never causes extra
+heartbeats. `status down|offline|ok` uses Atlas's declared state (`gateways:write`): while it is
+active the gateway stays listed but is left out of the Winlink-compatible feed; it ends by itself
+at `--until` (Atlas default 72 hours, at most 30 days). With no beacon running these work directly
+with the key. The other commands print how to start the beacon and exit with code 3. No answer on
+the socket ever contains the key.
+
 Running in the background:
 
 - Linux: `packaging/systemd/openrms-beacon.service` (install steps in the file; logs in journald)
