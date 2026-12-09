@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]  # macOS: not a target yet (runner capacity, untested)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -37,8 +37,6 @@ jobs:
           - { target: riscv64gc-unknown-linux-musl, os: linux, arch: riscv64, runner: ubuntu-latest, best_effort: true }
           - { target: x86_64-pc-windows-msvc, os: windows, arch: x86_64, runner: windows-latest }
           - { target: aarch64-pc-windows-msvc, os: windows, arch: aarch64, runner: windows-latest }
-          - { target: aarch64-apple-darwin, os: macos, arch: aarch64, runner: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos, arch: x86_64, runner: macos-latest }
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.best_effort == true }}
     env:
@@ -61,9 +59,6 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --target "$TARGET"
-      - name: Build (macOS)
-        if: matrix.os == 'macos'
         run: cargo build --release --locked --target "$TARGET"
       - name: Package
         shell: bash

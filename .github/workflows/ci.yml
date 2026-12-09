@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]  # macOS: not a target yet (runner capacity, untested)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

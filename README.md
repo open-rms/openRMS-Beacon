@@ -39,7 +39,7 @@ before it reaches the socket, and a unit test proves it. No serial port is ever 
 Download the archive for your system from the GitHub release, check it against
 `sha256sums.txt`, and unpack it. Binaries are unsigned in v0.1:
 
-- **macOS**: `xattr -d com.apple.quarantine openrms-beacon`
+- **macOS**: not a supported target yet (no CI or release builds); it should build from source with `cargo build --release`.
 - **Windows**: SmartScreen may say "Windows protected your PC": **More info → Run anyway**.
   See `packaging/windows/README.md`.
 

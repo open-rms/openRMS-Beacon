@@ -74,7 +74,7 @@ windows-latest MSVC and `cargo zigbuild` build fine; the Windows compile was not
 and aarch64 (build-only); macOS aarch64 and x86_64. `cargo test` natively on Linux, Windows, macOS.
 Release assets: `openrms-beacon-<ver>-<os>-<arch>.tar.gz` / `.zip` (binary, LICENSE, README,
 `beacon.example.toml`, `packaging/`) plus one `sha256sums.txt` (same layout as rigctlWeb). Unsigned
-for v0.1 (document Windows SmartScreen and `xattr -d com.apple.quarantine`).
+for v0.1 (document Windows SmartScreen). Priority: Linux first, Windows second; macOS is deferred (no CI or release builds).
 
 Per-OS paths (`--config` and `OPENRMS_BEACON_CONFIG` override):
 
