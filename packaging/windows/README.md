@@ -6,7 +6,10 @@ alternative for stations that run headless from boot.
 
 ## Install
 
-1. Unzip `openrms-beacon-<ver>-windows-x86_64.zip` to `C:\Program Files\openrms-beacon\`.
+1. Unzip `openrms-beacon-<ver>-windows-x86_64.zip`. Copy the contents of its top folder
+   `openrms-beacon-<ver>-windows-x86_64\` to `C:\Program Files\openrms-beacon\`, then copy
+   `packaging\windows\run-beacon.cmd` from there up next to `openrms-beacon.exe` (the script
+   runs the exe beside it).
    The binaries are unsigned: if SmartScreen says "Windows protected your PC", choose
    **More info → Run anyway** (or right-click the exe, Properties, tick **Unblock**).
 2. Create `%APPDATA%\openrms-beacon\` and copy `beacon.example.toml` there as `beacon.toml`.
@@ -21,10 +24,11 @@ alternative for stations that run headless from boot.
 
 ## Task Scheduler (default)
 
-From a Command Prompt (not as administrator):
+From a Command Prompt run as administrator (creating a log-on task needs it); `/RU` keeps the
+task under your own account and `/RL LIMITED` runs it without admin rights:
 
 ```
-schtasks /Create /TN "openrms-beacon" /SC ONLOGON /RL LIMITED /TR "\"C:\Program Files\openrms-beacon\run-beacon.cmd\""
+schtasks /Create /TN "openrms-beacon" /SC ONLOGON /RU "%USERNAME%" /IT /RL LIMITED /TR "\"C:\Program Files\openrms-beacon\run-beacon.cmd\""
 ```
 
 Then open Task Scheduler, find **openrms-beacon**, Properties:

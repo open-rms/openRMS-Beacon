@@ -155,8 +155,9 @@ impl Config {
         if self.beacon.heartbeat_s < 60 {
             bail!("heartbeat_s must be at least 60 (Atlas allows 120 heartbeats/hour per key)");
         }
-        if self.rig.poll_s == 0 {
-            bail!("poll_s must be at least 1");
+        // A read stays known for 5 minutes; a slower poll would drop a frequency that is known.
+        if !(1..=60).contains(&self.rig.poll_s) {
+            bail!("poll_s must be 1 to 60");
         }
         check_url(&self.atlas.url)
     }
@@ -323,6 +324,7 @@ mod tests {
             "[[node]]\ncallsign = \"A\"\nid = \"../x\"\n",
             "[beacon]\nheartbeat_s = 30\n[[node]]\ncallsign = \"A\"\n",
             "[rig]\npoll_s = 0\n[[node]]\ncallsign = \"A\"\n",
+            "[rig]\npoll_s = 61\n[[node]]\ncallsign = \"A\"\n",
             "[atlas]\nurl = \"http://atlas.example\"\n[[node]]\ncallsign = \"A\"\n",
             "[[node]]\ncallsign = \"A\"\n[[node.channel]]\nmodem = \"vara\"\n",
         ];

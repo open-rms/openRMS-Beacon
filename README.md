@@ -24,7 +24,7 @@ Nothing else: no hostnames, IPs or other machine details. Atlas `warnings` in th
 ### Privacy: opt in to live frequency
 
 The live frequency and busy state are **public** on Atlas. Both `report_frequency` and
-`report_busy` are **off** by default. With `report_frequency` off, the beacon never talks to
+`report_busy` are **off** by default. With `report_frequency` off, `run` never talks to
 rigctld and only reports that the gateway is up (and its modem when all channels share one).
 `report_busy` is accepted but v0.1 cannot observe busy, so it is never sent.
 
