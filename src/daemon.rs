@@ -369,6 +369,10 @@ impl Beacon {
                     "declared state of {}: {declared}",
                     self.cfg.node[i].callsign
                 );
+                // Atlas has answered: status reflects it now, not at the next heartbeat.
+                self.nodes[i].declared_active = !declared.is_null();
+                let snap = self.status();
+                *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                 Ok(json!({"node": self.cfg.node[i].callsign, "declared": declared}))
             }
             _ => Err(format!("unknown method {method}")),

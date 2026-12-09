@@ -832,3 +832,28 @@ fn declared_state_active_warning_is_shown() {
         false
     );
 }
+
+#[test]
+fn set_and_clear_update_status_at_once() {
+    let atlas = MockAtlas::start("{}");
+    atlas.beat_replies.lock().unwrap().push_back(Reply {
+        status: 200,
+        headers: vec![],
+        body: r#"{"ok":true,"at":"x","warnings":["declared_state_active"]}"#.into(),
+    });
+    let mut b = state_beacon(&atlas);
+    let active = |b: &Beacon| b.snapshot.lock().unwrap()["nodes"][0]["declaredActive"].clone();
+    b.tick(Instant::now());
+    assert_eq!(active(&b), true);
+    b.call("state.clear", &json!({})).unwrap();
+    assert_eq!(active(&b), false, "cleared without waiting for a heartbeat");
+    b.call("state.set", &json!({"state": "offline"})).unwrap();
+    assert_eq!(active(&b), true, "set without waiting for a heartbeat");
+    atlas
+        .state_replies
+        .lock()
+        .unwrap()
+        .push_back(mock::reply(429, r#"{"error":"rate_limited"}"#));
+    assert!(b.call("state.clear", &json!({})).is_err());
+    assert_eq!(active(&b), true, "a failed clear changes nothing");
+}
