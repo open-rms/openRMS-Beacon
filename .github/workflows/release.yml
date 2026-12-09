@@ -2,6 +2,7 @@
 #   openrms-beacon-<ver>-<os>-<arch>.tar.gz (Linux, macOS) / .zip (Windows), each holding
 #   openrms-beacon-<ver>-<os>-<arch>/ with the binary, LICENSE, README.md, beacon.example.toml, packaging/.
 # Linux targets are static musl builds via cargo-zigbuild; armv6 and riscv64 are best effort.
+# cargo test runs natively on Linux, Windows and macOS first; publish waits for it.
 name: release
 
 on:
@@ -12,6 +13,18 @@ permissions:
   contents: write
 
 jobs:
+  # Native tests on each OS; nothing is published unless they pass.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+
   build:
     strategy:
       fail-fast: false
@@ -71,7 +84,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
