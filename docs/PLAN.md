@@ -116,8 +116,14 @@ optional `node` (callsign or index, default the first). CLI: `status [--json]`,
 `status down|offline|ok [--note --until --node]`, `logs -n`, `reload`, `config get|set`; exit 3
 when no daemon answers.
 
-**Headless installer** (phase 1b, designed here, not built yet). Always available, with or without
-the GUI, for ssh/Ansible:
+**Headless installer** (phase 1b: built for Linux systemd, system and `--user`; Windows and macOS
+say "not implemented yet", exit 3). Changes from the design below: `--no-start` exits 0 (it is
+the requested outcome; the JSON says why it isn't running), a missing key exits 3; `--root <dir>`
+installs under a fake root and runs no commands (tests); the global `--config` is the file to
+install; the polkit rule covers start/stop/restart only (polkit can't scope enable/disable to one
+unit). Release archives stay static musl builds (`linux-x86_64`, `linux-aarch64`, `linux-armv7`)
+with `sha256sums.txt`; no separate gnu builds. Always available, with or without the GUI, for
+ssh/Ansible:
 
 ```
 openrms-beacon service install --yes [--user] [--config <file>]

@@ -39,6 +39,44 @@ before it reaches the socket, and a unit test proves it. No serial port is ever 
 
 ## Install
 
+### Linux, unattended (ssh, Ansible)
+
+`install.sh` downloads the release for this machine (x86_64, aarch64, armv7), checks it against
+the release's `sha256sums.txt`, installs `/usr/local/bin/openrms-beacon` and runs
+`openrms-beacon service install --yes` with your flags. It never prompts.
+
+```
+sudo sh install.sh --version 0.3.0 --callsign N0CALL-10 --key-from-env ORMK_KEY
+sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # offline: a binary you copied
+sh install.sh --user --version 0.3.0 --callsign N0CALL-10              # no root: a user service
+```
+
+The installer is in the binary, so the same works without the script:
+
+```
+sudo openrms-beacon service install --yes --callsign N0CALL-10 --key-from-env ORMK_KEY
+     [--user] [--config beacon.toml] [--atlas-url U] [--rigctld host:port] [--key-file F]
+     [--no-start] [--enable | --no-enable] [--dry-run] [--json]
+sudo openrms-beacon service uninstall --yes [--purge]
+openrms-beacon service start|stop|restart|enable|disable|status [--user]
+```
+
+It creates the `openrms-beacon` user, `/etc/openrms-beacon/beacon.toml` (privacy opt-ins off),
+the key in `/var/lib/openrms-beacon/key` (0600, owned by the service user), the systemd unit and
+a polkit rule that lets members of the `openrms-beacon` group start, stop and restart the service
+without a password (`usermod -aG openrms-beacon <you>`; enable/disable still need sudo). Give the
+key with `--key-file` or `--key-from-env` (never as an argument, which `ps` shows), or leave it
+out and run `sudo -u openrms-beacon openrms-beacon --config /etc/openrms-beacon/beacon.toml login`
+afterwards. Re-running with the same flags changes nothing; changed flags rewrite only what
+changed (the old config is kept as `.bak`) and restart the service. `--dry-run` prints every
+action and changes nothing; `--json` prints one object (never the key). Exit codes: 0 done (also
+with `--no-start`), 1 failed, 2 refused (no `--yes`, not root, a missing flag), 3 installed but
+not running (no key yet, or it failed to start: `journalctl -u openrms-beacon`).
+`--no-gui-autostart` is accepted for scripts; there is no GUI build yet. Windows and macOS: not
+yet (exit 3).
+
+### By hand
+
 Download the archive for your system from the GitHub release, check it against
 `sha256sums.txt`, and unpack it. Binaries are unsigned in v0.1:
 
