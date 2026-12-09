@@ -23,3 +23,15 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --locked --features procs -- -D warnings  # optional feature, not released
       - run: cargo test --locked
+
+  # Sysops often build with their distro's rustc (Debian 13: 1.85.1). Cargo.lock must resolve to
+  # crates that build there; this job keeps it that way.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo test --locked
+      - run: cargo test --locked --features procs
