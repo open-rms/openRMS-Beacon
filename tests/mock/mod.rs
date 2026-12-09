@@ -1,0 +1,172 @@
+//! Localhost fakes shared by the in-crate tests and tests/cli.rs: a rigctld that answers `+f`,
+//! and a minimal HTTP/1.1 Atlas that records every request.
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+pub struct FakeRig {
+    pub addr: String,
+    /// None: answer `RPRT -1` (rig not responding).
+    pub freq: Arc<Mutex<Option<u64>>>,
+    /// Every byte any client wrote.
+    pub received: Arc<Mutex<Vec<u8>>>,
+}
+
+impl FakeRig {
+    pub fn start(freq: u64) -> FakeRig {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let f = Arc::new(Mutex::new(Some(freq)));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (f2, r2) = (f.clone(), received.clone());
+        thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                let mut line = String::new();
+                if BufReader::new(&s).read_line(&mut line).is_err() {
+                    continue;
+                }
+                r2.lock().unwrap().extend_from_slice(line.as_bytes());
+                let reply = match (line.as_str(), *f2.lock().unwrap()) {
+                    ("+f\n", Some(hz)) => format!("get_freq:\nFrequency: {hz}\nRPRT 0\n"),
+                    _ => "RPRT -1\n".to_string(),
+                };
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        FakeRig {
+            addr,
+            freq: f,
+            received,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Req {
+    pub method: String,
+    pub path: String,
+    pub auth: String,
+    pub body: String,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+pub struct MockAtlas {
+    pub url: String,
+    pub requests: Arc<Mutex<Vec<Req>>>,
+    /// Replies for heartbeats, used in order; when empty, 200 with no warnings.
+    pub beat_replies: Arc<Mutex<VecDeque<Reply>>>,
+}
+
+impl MockAtlas {
+    pub fn start(gateways_json: &str) -> MockAtlas {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let beat_replies = Arc::new(Mutex::new(VecDeque::new()));
+        let (reqs, replies, gws) = (
+            requests.clone(),
+            beat_replies.clone(),
+            gateways_json.to_string(),
+        );
+        thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s);
+                let mut first = String::new();
+                if r.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut parts = first.split_whitespace();
+                let (method, path) = (
+                    parts.next().unwrap_or("").to_string(),
+                    parts.next().unwrap_or("").to_string(),
+                );
+                let (mut len, mut auth) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+                    match k.to_ascii_lowercase().as_str() {
+                        "content-length" => len = v.trim().parse().unwrap_or(0),
+                        "authorization" => auth = v.trim().to_string(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body).to_string();
+                let reply = if method == "GET" && path == "/api/v1/me/gateways" {
+                    Reply {
+                        status: 200,
+                        headers: vec![],
+                        body: gws.clone(),
+                    }
+                } else if method == "POST" && path.ends_with("/heartbeat") {
+                    replies.lock().unwrap().pop_front().unwrap_or(Reply {
+                        status: 200,
+                        headers: vec![],
+                        body: r#"{"ok":true,"at":"2026-12-09T00:00:00Z","warnings":[]}"#.into(),
+                    })
+                } else {
+                    Reply {
+                        status: 404,
+                        headers: vec![],
+                        body: r#"{"error":"not_found"}"#.into(),
+                    }
+                };
+                reqs.lock().unwrap().push(Req {
+                    method,
+                    path,
+                    auth,
+                    body,
+                });
+                let mut out = format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply.status,
+                    reply.body.len()
+                );
+                for (k, v) in &reply.headers {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                out.push_str(&reply.body);
+                let _ = r.get_mut().write_all(out.as_bytes());
+            }
+        });
+        MockAtlas {
+            url,
+            requests,
+            beat_replies,
+        }
+    }
+
+    pub fn beats(&self) -> Vec<Req> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .cloned()
+            .collect()
+    }
+}
+
+pub const GW_ID: &str = "0b9b3c8e-1f0a-4d6e-9a43-5c1b2d3e4f50";
+
+pub fn gateways_json() -> String {
+    format!(
+        r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false}},
+        {{"id":"11111111-2222-3333-4444-555555555555","source":"winlink","callsign":"N0CALL-11","channelsReadOnly":true}}]}}"#
+    )
+}
