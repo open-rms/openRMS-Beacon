@@ -17,9 +17,12 @@ listings first, then claimed Winlink ones (`source`, `channelsReadOnly`).
 ## Auth
 v0.1: the sysop pastes an `ormk_` key minted at https://auth.openrms.dev/keys with scopes
 `heartbeat`, `gateways:read`, `gateways:write` (audience: Atlas). Key from a 0600 file or env
-`ORMK_KEY`, never from the TOML. v0.2: `login` via the Accounts device flow (needs the
-`openrms-beacon` client registered in Accounts, identity.md §8) and key renewal (port the logic of
-openRMS-Watch `src/keys.rs`: `POST /api/v1/keys/renew`, 30 days ahead).
+`ORMK_KEY`, never from the TOML. v0.2 (done): `login` via the Accounts device flow, client
+`openrms-beacon` (public; must be registered in Accounts, identity.md §8, linked to the issuer,
+key policy Atlas `heartbeat gateways:read gateways:write`, renewable, at least 90 days), scope
+`openid keys`, `resource={issuer}` only, no refresh token; then `POST {issuer}/api/v1/keys`.
+Key renewal ported from openRMS-Watch `src/keys.rs` (`POST /api/v1/keys/renew`, 30 days ahead,
+a third of the lifetime at most). Hand-rolled with ureq (`openrms-auth` is unpublished).
 
 ## Rules that matter
 - **Never key the radio.** rigctld client allowlist: `f` and `m` only (use the `+` extended form).
@@ -42,14 +45,15 @@ openRMS-Watch `src/keys.rs`: `POST /api/v1/keys/renew`, 30 days ahead).
 [beacon] heartbeat_s = 120  report_frequency = false  report_busy = false  sync_channels = false
 [[node]] callsign = "N0CALL-10"  id = ""   # empty: look up by callsign via GET /me/gateways
   [[node.channel]] modem = "vara-hf" variant = "2300" frequency_hz = 7101500 service_code = "PUBLIC" host = "127.0.0.1:8300"
-[detect] enabled = true  interval_s = 60  processes = false
+[detect] enabled = false  interval_s = 60  processes = false   # [beacon] report_detected = false
 ```
 
 ## Detection (v0.2)
 **Do not connect to a port a gateway program may be using.** VARA's host port accepts ONE client, so
 a probe on 8300/8301 could refuse or disturb the sysop's own Pat/BPQ/gateway connection. Prefer
-"is something listening" checks that open no connection (Linux `/proc/net/tcp`, Windows
-`GetExtendedTcpTable`, macOS `lsof`/`netstat`), plus the process-name check. Connect probes only
+"is something listening" checks that open no connection (Linux `/proc/net/tcp{,6}`, Windows
+`netstat -an` as a child process; built that way in v0.2, no connect probes at all), plus the
+optional process-name check (log only). Connect probes only
 for ports that tolerate several clients (e.g. a KISS TCP port the sysop marks as shareable) and
 never send commands. The rest of this section was drafted before that caveat: re-read it that way.
 Read-only TCP connect, 1 s timeout, never send PTT/CONNECT. VARA-family (VARA HF/FM, Mercury,
@@ -64,8 +68,7 @@ Unknown modems (Whale, FreeDATA) report "unconfirmed". Detection never changes t
 Single binary crate, blocking std (no tokio), `ureq` with rustls (no OpenSSL), `serde`, `toml`,
 `clap`. Tiny rigctld client written here (~60 lines). Modules: `config`, `rig`, `detect`, `atlas`,
 `keys`, `main`. Foreground process: `openrms-beacon run` (logs to stderr); every service wrapper is
-trivial. `openrms-auth` from openRMS-Libs only from v0.2 (git dep pinned by rev; Libs is
-unpublished, org URL: use github.com/open-rms).
+trivial. No `openrms-auth` dependency: Libs is unpublished, so the device flow is hand-rolled.
 
 Targets (CI on tag `v*`, GitHub Actions). The only C is `ring` (rustls's crypto), which
 windows-latest MSVC and `cargo zigbuild` build fine; the Windows compile was not verified locally

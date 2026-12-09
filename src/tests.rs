@@ -40,7 +40,7 @@ fn opt_in_off_sends_no_frequency_and_never_asks_rigctld() {
     assert_eq!(beats[0].auth, format!("Bearer {KEY}"));
     assert_eq!(
         body(&beats[0]),
-        json!({"currentModem": "vara-hf", "software": "openrms-beacon 0.1.0"})
+        json!({"currentModem": "vara-hf", "software": atlas::SOFTWARE})
     );
     assert!(
         rig.received.lock().unwrap().is_empty(),
@@ -55,7 +55,7 @@ fn opt_in_off_with_several_modems_sends_no_modem() {
     b.tick(Instant::now());
     assert_eq!(
         body(&atlas.beats()[0]),
-        json!({"software": "openrms-beacon 0.1.0"})
+        json!({"software": atlas::SOFTWARE})
     );
 }
 
@@ -67,7 +67,7 @@ fn opt_in_on_reports_frequency_and_changes() {
     b.tick(t0);
     assert_eq!(
         body(&atlas.beats()[0]),
-        json!({"currentFrequencyHz": 10_145_000, "currentModem": "ardop", "software": "openrms-beacon 0.1.0"})
+        json!({"currentFrequencyHz": 10_145_000, "currentModem": "ardop", "software": atlas::SOFTWARE})
     );
     // The rig moves: no beat inside 20 s, one at 20 s, then quiet until the periodic one.
     *rig.freq.lock().unwrap() = Some(7_102_000);
@@ -77,7 +77,7 @@ fn opt_in_on_reports_frequency_and_changes() {
     b.tick(t0 + s(20));
     assert_eq!(
         body(&atlas.beats()[1]),
-        json!({"currentFrequencyHz": 7_102_000, "currentModem": "vara-hf", "software": "openrms-beacon 0.1.0"})
+        json!({"currentFrequencyHz": 7_102_000, "currentModem": "vara-hf", "software": atlas::SOFTWARE})
     );
     b.tick(t0 + s(25));
     b.tick(t0 + s(139));

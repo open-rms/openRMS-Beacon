@@ -1,8 +1,8 @@
 # Release on a v* tag: one archive per target plus sha256sums.txt. Unsigned for v0.1.
-#   openrms-beacon-<ver>-<os>-<arch>.tar.gz (Linux, macOS) / .zip (Windows), each holding
+#   openrms-beacon-<ver>-<os>-<arch>.tar.gz (Linux) / .zip (Windows), each holding
 #   openrms-beacon-<ver>-<os>-<arch>/ with the binary, LICENSE, README.md, beacon.example.toml, packaging/.
 # Linux targets are static musl builds via cargo-zigbuild; armv6 and riscv64 are best effort.
-# cargo test runs natively on Linux, Windows and macOS first; publish waits for it.
+# cargo test runs natively on Linux and Windows first; publish waits for it.
 name: release
 
 on:

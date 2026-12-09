@@ -378,7 +378,7 @@ mod tests {
     fn example_parses() {
         let c = Config::parse(include_str!("../beacon.example.toml")).unwrap();
         assert!(
-            !c.beacon.report_frequency,
+            !c.beacon.report_frequency && !c.beacon.report_detected && !c.detect.enabled,
             "the example must keep privacy opt-ins off"
         );
         assert_eq!(c.node[0].channel[0].modem, "vara-hf");

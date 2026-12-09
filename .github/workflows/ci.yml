@@ -1,4 +1,4 @@
-# Every push to main and every pull request: fmt, clippy and tests on Linux, Windows and macOS.
+# Every push to main and every pull request: fmt, clippy and tests on Linux and Windows.
 name: ci
 
 on:
@@ -21,4 +21,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --features procs -- -D warnings  # optional feature, not released
       - run: cargo test --locked

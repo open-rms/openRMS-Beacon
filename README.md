@@ -4,9 +4,10 @@
 gateway is doing right now: that it is up, the modem in use and, if you opt in, the radio's
 current frequency (read from Hamlib `rigctld`, read-only). No SDR needed.
 **Consumes:** openRMS Atlas API (heartbeat, `/me/gateways`), an Accounts-minted `ormk_` key, and
-optionally `rigctld`. **Status:** v0.1. **License:** MIT.
+optionally `rigctld`. **Status:** v0.2. **License:** MIT.
 
-Runs on Linux, Windows and macOS (x86_64, aarch64, and best-effort armv7/armv6/riscv64).
+Runs on Linux and Windows (x86_64, aarch64, and best-effort armv7/armv6/riscv64); macOS is not
+a target yet.
 Design and milestones: `docs/PLAN.md`.
 
 ## What it sends
@@ -18,16 +19,18 @@ always get through; the total stays within 90 an hour. Each heartbeat holds only
 - `software`: `openrms-beacon <version>`
 - `currentModem`: from your configured channels (see `beacon.example.toml`)
 - `currentFrequencyHz`: **only if `report_frequency = true`**
+- `detected`: which configured modems are running, **only if `report_detected = true`** and
+  `[detect] enabled = true` (see Detection)
 
 Nothing else: no hostnames, IPs or other machine details. Atlas `warnings` in the reply
 (`frequency_unlisted`, `modem_unlisted`) are logged.
 
 ### Privacy: opt in to live frequency
 
-The live frequency and busy state are **public** on Atlas. Both `report_frequency` and
-`report_busy` are **off** by default. With `report_frequency` off, `run` never talks to
-`report_busy` is accepted but **not yet sent**: v0.1 has no way to observe busy.
-`report_busy` is accepted but v0.1 cannot observe busy, so it is never sent.
+The live frequency and busy state are **public** on Atlas. `report_frequency`, `report_busy`,
+`report_detected` and `[detect] enabled` are all **off** by default. With `report_frequency`
+off, `run` never talks to rigctld. `report_busy` is accepted but **not yet sent**: the beacon has
+no way to observe busy yet.
 
 ### The radio is never keyed
 
@@ -48,12 +51,66 @@ some C; the release builds use MSVC on Windows and `cargo zigbuild` for Linux).
 
 ## Key
 
-Mint a key at **https://auth.openrms.dev/keys** for the **Atlas** audience with the scopes
-`heartbeat`, `gateways:read` and `gateways:write` (v0.1 uses the first two; `gateways:write` is
-for channel sync later). Save it, one line, as the file `key` next to `beacon.toml`, readable only
-by you (`chmod 600 key`; the beacon refuses a key file others can read on Linux and macOS).
-Or set the `ORMK_KEY` environment variable, which wins over the file. The key never goes in
-`beacon.toml` (a config containing one is refused) and is never logged.
+The easy way, once `beacon.toml` exists (see Config):
+
+```
+openrms-beacon login
+```
+
+It prints a web address and a code. Open the address on any device, sign in to openRMS and enter
+the code. The beacon then mints its own Atlas key (scopes `heartbeat`, `gateways:read`,
+`gateways:write`; 90 days; renewable) and saves it as `key_file` next to `beacon.toml`, readable
+only by you (0600 on Linux; on Windows keep the config in `%APPDATA%\openrms-beacon\`, which only
+your account can read). The file is replaced atomically, so a failed login leaves an old key
+untouched. Neither the sign-in token nor the key is ever printed or logged. `[atlas] issuer`
+chooses the Accounts server (default `https://auth.openrms.dev`).
+
+Or by hand: mint a key at **https://auth.openrms.dev/keys** for the **Atlas** audience with the
+scopes `heartbeat`, `gateways:read` and `gateways:write` (`gateways:write` is for channel sync
+later). Save it, one line, as the file `key` next to `beacon.toml` (`chmod 600 key`; the beacon
+refuses a key file others can read on Linux). Or set the `ORMK_KEY` environment variable, which
+wins over the file. The key never goes in `beacon.toml` (a config containing one is refused).
+
+### Renewal
+
+While `run` is active it checks the key's expiry every hour. A **renewable** key from `key_file`
+(what `login` makes) renews itself 30 days before it expires (`POST {issuer}/api/v1/keys/renew`;
+Accounts emails you each time). The new key is written to a temp file and renamed over the old
+one, so the old key is never lost before the new one is saved. If Accounts can't be reached the
+beacon retries every 30 s for 10 minutes, then hourly; if Accounts refuses, it stops and asks you
+to run `login`. Keys pasted from the keys page are not renewable, and a key from `ORMK_KEY` is
+never renewed (the variable would still hold the old, revoked key): for those the beacon logs a
+warning 14 days and 3 days before expiry.
+
+## Detection
+
+With `[detect] enabled = true` the beacon checks every `interval_s` (default 60) which modems are
+really running, **without ever connecting to their ports**: VARA's host port accepts one client,
+so even a probe could disturb your gateway's own connection. It only asks the OS which local TCP
+ports are listening:
+
+- Linux: reads `/proc/net/tcp` and `/proc/net/tcp6`.
+- Windows: runs `netstat -an` (10 s timeout). The state word is matched in English
+  (`LISTENING`); in other languages a listener is still recognised by its `0.0.0.0:0` remote end.
+- Other systems: detection logs "unsupported" and does nothing.
+
+Each channel is checked at its `host` (`host:port`; only this machine: a remote host is logged as
+"not checked") or at its modem's usual port: VARA family (vara-hf, vara-fm, mercury, xara, data2g,
+aether-hf, ion-hf, vardefm) 8300, XARA and Aether also 8100 (KISS), modem73 8001, ARDOP 8515
+(unverified). A listening 8300 means *some* VARA-family modem; which one can't be told. Results
+are logged when they change:
+
+- **confirmed**: the channel's port is listening;
+- **config-only** (warning): configured, but nothing listens there;
+- **running but unconfigured** (info): a well-known modem port listens that no channel covers.
+
+With `report_detected = true`, every heartbeat carries `detected: [{modem, confirmed}]` for the
+configured modems that were checked (`confirmed: true` only when that channel's own port is
+listening). Detection never changes your listing and never writes anything.
+
+Optional: build with `cargo build --release --features procs` and set `[detect] processes = true`
+to also log which modem programs are running (best-effort process names; log only, never changes
+`confirmed`). Release archives are built without it.
 
 ## Config
 
@@ -75,8 +132,9 @@ callsign, set `id` to choose. One `[[node]]` per config in v0.1.
 ## Run
 
 ```
+openrms-beacon login   # sign in with openRMS Accounts and save a new key
 openrms-beacon check   # config, key, rigctld, Atlas and the gateway id; sends no heartbeat
-openrms-beacon run     # foreground; logs to stderr
+openrms-beacon run     # foreground; logs to stderr; renews the key when due
 ```
 
 `run` honours Atlas `429 Retry-After` (nothing is sent before it passes), waits longer after

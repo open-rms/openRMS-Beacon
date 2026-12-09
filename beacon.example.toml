@@ -2,11 +2,13 @@
 #   Linux service: /etc/openrms-beacon/        Linux user: ~/.config/openrms-beacon/
 #   macOS: ~/Library/Application Support/openrms-beacon/
 #   Windows: %APPDATA%\openrms-beacon\  (or %ProgramData%\openrms-beacon\)
-# The API key never goes in this file: put it in key_file (chmod 600) or the ORMK_KEY env var.
+# The API key never goes in this file: run `openrms-beacon login` (writes key_file, 0600), or put
+# a key in key_file yourself (chmod 600), or set the ORMK_KEY env var.
 
 [atlas]
 url = "https://atlas.openrms.dev"
 key_file = "key"            # relative to this file's directory
+issuer = "https://auth.openrms.dev"  # openRMS Accounts, for login and key renewal
 
 [rig]
 rigctld = "127.0.0.1:4532"  # Hamlib rigctld, read only (used only when report_frequency = true)
@@ -16,7 +18,14 @@ poll_s = 5
 heartbeat_s = 120           # at least 60
 # Privacy: the live frequency and busy state are PUBLIC on Atlas. Both are off unless you opt in.
 report_frequency = false
-report_busy = false         # accepted, not yet sent (v0.1 cannot observe busy)
+report_busy = false         # accepted, not yet sent (busy can't be observed yet)
+report_detected = false     # send which configured modems are running (needs [detect] enabled)
+
+[detect]
+# Checks which local TCP ports are listening; never connects to them. Linux and Windows only.
+enabled = false
+interval_s = 60
+processes = false           # log modem process names; needs a build with --features procs
 
 [[node]]
 callsign = "N0CALL-10"
@@ -27,3 +36,4 @@ id = ""                     # empty: looked up by callsign (GET /api/v1/me/gatew
   [[node.channel]]
   modem = "vara-hf"
   frequency_hz = 7101500
+  # host = "127.0.0.1:8300"  # where detection looks (default: the modem's usual local port)
