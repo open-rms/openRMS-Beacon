@@ -1,0 +1,294 @@
+//! Atlas client (heartbeat, GET /me/gateways) and the heartbeat rate limiter.
+
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub const SOFTWARE: &str = concat!("openrms-beacon ", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug)]
+pub enum Fail {
+    /// HTTP status, Atlas's `error` text (or the body), Retry-After seconds on a 429.
+    Status(u16, String, Option<u64>),
+    Transport(String),
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Fail::Status(code, msg, _) => write!(f, "HTTP {code}: {msg}"),
+            Fail::Transport(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Gateway {
+    pub id: String,
+    #[serde(default)]
+    pub callsign: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub channels_read_only: bool,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+    key: String,
+}
+
+impl Client {
+    pub fn new(base: &str, key: String) -> Client {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(SOFTWARE)
+            .build();
+        Client {
+            agent,
+            base: base.trim_end_matches('/').to_string(),
+            key,
+        }
+    }
+
+    fn auth(&self, r: ureq::Request) -> ureq::Request {
+        r.set("Authorization", &format!("Bearer {}", self.key))
+    }
+
+    pub fn my_gateways(&self) -> Result<Vec<Gateway>, Fail> {
+        #[derive(Deserialize)]
+        struct Resp {
+            gateways: Vec<Gateway>,
+        }
+        let r = self
+            .auth(self.agent.get(&format!("{}/api/v1/me/gateways", self.base)))
+            .call()
+            .map_err(fail)?;
+        let body: Resp = r
+            .into_json()
+            .map_err(|e| Fail::Transport(format!("bad /me/gateways reply: {e}")))?;
+        Ok(body.gateways)
+    }
+
+    /// POST the heartbeat; Ok holds the response `warnings`.
+    pub fn heartbeat(&self, id: &str, body: &Value) -> Result<Vec<String>, Fail> {
+        let url = format!("{}/api/v1/gateways/{id}/heartbeat", self.base);
+        let r = self
+            .auth(self.agent.post(&url))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+            .map_err(fail)?;
+        let v: Value = r.into_json().unwrap_or(Value::Null);
+        Ok(v["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(String::from))
+            .collect())
+    }
+}
+
+fn fail(e: ureq::Error) -> Fail {
+    match e {
+        ureq::Error::Status(code, r) => {
+            let retry = (code == 429).then(|| retry_after(r.header("Retry-After")));
+            let body = r.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .unwrap_or_else(|| body.chars().take(200).collect());
+            Fail::Status(code, msg, retry)
+        }
+        e => Fail::Transport(e.to_string()),
+    }
+}
+
+/// Seconds to wait after a 429: the header when it is a sane integer, else 5 minutes.
+pub fn retry_after(h: Option<&str>) -> u64 {
+    h.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(300, |s| s.clamp(1, 3600))
+}
+
+/// The gateway whose callsign matches exactly (ignoring case). Two matches (an openRMS listing
+/// and a claimed Winlink one) is an error: the sysop sets `id` to pick one.
+pub fn find_node(gws: &[Gateway], callsign: &str) -> Result<Gateway, String> {
+    let hits: Vec<&Gateway> = gws
+        .iter()
+        .filter(|g| g.callsign.eq_ignore_ascii_case(callsign.trim()))
+        .collect();
+    match hits.as_slice() {
+        [g] => Ok((*g).clone()),
+        [] => Err(format!(
+            "no gateway with callsign {callsign} among the {} this key manages",
+            gws.len()
+        )),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|g| format!("{} ({})", g.id, g.source))
+                .collect();
+            Err(format!(
+                "{} gateways match {callsign}: {}; set id in [[node]] to pick one",
+                many.len(),
+                list.join(", ")
+            ))
+        }
+    }
+}
+
+pub const MIN_GAP: Duration = Duration::from_secs(20);
+pub const HOURLY_CAP: usize = 90;
+const HOUR: Duration = Duration::from_secs(3600);
+const MAX_BACKOFF: Duration = Duration::from_secs(1800);
+
+pub enum Outcome {
+    Ok,
+    RetryAfter(u64),
+    Failed,
+}
+
+/// When to send a heartbeat: every `every`, plus on a change (at least MIN_GAP apart), never more
+/// than HOURLY_CAP per hour, nothing before a 429's Retry-After, and doubling waits after errors.
+/// Every attempt counts, failed or not.
+pub struct Limiter {
+    every: Duration,
+    sent: VecDeque<Instant>,
+    last: Option<Instant>,
+    not_before: Option<Instant>,
+    failures: u32,
+}
+
+impl Limiter {
+    pub fn new(every: Duration) -> Limiter {
+        Limiter {
+            every,
+            sent: VecDeque::new(),
+            last: None,
+            not_before: None,
+            failures: 0,
+        }
+    }
+
+    pub fn due(&mut self, now: Instant, changed: bool) -> bool {
+        while self
+            .sent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= HOUR)
+        {
+            self.sent.pop_front();
+        }
+        if self.sent.len() >= HOURLY_CAP || self.not_before.is_some_and(|t| now < t) {
+            return false;
+        }
+        let Some(last) = self.last else { return true };
+        let since = now.duration_since(last);
+        let wait = (self.every * 2u32.pow(self.failures)).min(MAX_BACKOFF.max(self.every));
+        since >= wait || (changed && self.failures == 0 && since >= MIN_GAP)
+    }
+
+    pub fn record(&mut self, now: Instant, outcome: Outcome) {
+        self.sent.push_back(now);
+        self.last = Some(now);
+        match outcome {
+            Outcome::Ok => self.failures = 0,
+            Outcome::RetryAfter(s) => self.not_before = Some(now + Duration::from_secs(s)),
+            Outcome::Failed => self.failures = (self.failures + 1).min(10),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn periodic_and_change() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(s(120));
+        assert!(l.due(t0, false), "first beat goes at once");
+        l.record(t0, Outcome::Ok);
+        assert!(!l.due(t0 + s(19), true), "change beats are 20 s apart");
+        assert!(l.due(t0 + s(20), true));
+        assert!(!l.due(t0 + s(119), false));
+        assert!(l.due(t0 + s(120), false));
+    }
+
+    #[test]
+    fn hourly_cap() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(s(60));
+        let mut sent = 0;
+        for i in 0..3600 / 20 {
+            let t = t0 + s(i * 20);
+            if l.due(t, true) {
+                l.record(t, Outcome::Ok);
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, HOURLY_CAP);
+        assert!(l.due(t0 + s(3600), false), "the window slides");
+    }
+
+    #[test]
+    fn retry_after_blocks_everything() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(s(120));
+        l.record(t0, Outcome::RetryAfter(600));
+        assert!(!l.due(t0 + s(120), false));
+        assert!(!l.due(t0 + s(599), true));
+        assert!(l.due(t0 + s(600), false));
+        assert_eq!(retry_after(Some("42")), 42);
+        assert_eq!(retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")), 300);
+        assert_eq!(retry_after(None), 300);
+        assert_eq!(retry_after(Some("0")), 1);
+    }
+
+    #[test]
+    fn backoff_doubles_and_resets() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(s(120));
+        l.record(t0, Outcome::Failed);
+        assert!(!l.due(t0 + s(239), true), "no change beats while failing");
+        assert!(l.due(t0 + s(240), false));
+        let t1 = t0 + s(240);
+        l.record(t1, Outcome::Failed);
+        assert!(!l.due(t1 + s(479), false));
+        assert!(l.due(t1 + s(480), false));
+        for _ in 0..10 {
+            l.record(t1, Outcome::Failed);
+        }
+        assert!(l.due(t1 + MAX_BACKOFF, false), "capped");
+        l.record(t1, Outcome::Ok);
+        assert!(l.due(t1 + s(120), false));
+    }
+
+    #[test]
+    fn node_lookup() {
+        let g = |id: &str, call: &str, source: &str| Gateway {
+            id: id.into(),
+            callsign: call.into(),
+            source: source.into(),
+            channels_read_only: source == "winlink",
+        };
+        let gws = vec![
+            g("a", "N0CALL-10", "openrms"),
+            g("b", "N0CALL-11", "winlink"),
+            g("c", "N0CALL-11", "openrms"),
+        ];
+        assert_eq!(find_node(&gws, "n0call-10").unwrap().id, "a");
+        assert!(find_node(&gws, "N0CALL").is_err(), "SSID must match");
+        let e = find_node(&gws, "N0CALL-11").unwrap_err();
+        assert!(
+            e.contains("b (winlink)") && e.contains("c (openrms)"),
+            "{e}"
+        );
+    }
+}
