@@ -16,6 +16,8 @@ mod detect;
 mod ipc;
 mod keys;
 mod rig;
+#[cfg(target_os = "linux")]
+mod service;
 mod when;
 
 use anyhow::{Result, bail};
@@ -118,6 +120,99 @@ hour per key."
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Install, remove or control the background service (Linux systemd; never prompts)
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install or update the service: user, dirs, config, key, unit, polkit rule; then start it.
+    /// Idempotent. Exit codes: 0 done, 1 failed, 2 refused, 3 installed but not running.
+    /// The global --config <file> is the config to install.
+    Install(InstallArgs),
+    /// Stop and remove the service (--purge: also config, key, binary and the system user)
+    Uninstall {
+        #[arg(long)]
+        yes: bool,
+        /// The systemd user service instead of the system one
+        #[arg(long)]
+        user: bool,
+        #[arg(long)]
+        purge: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        /// Act on files under this directory, run no commands (testing)
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    Start(Unit),
+    Stop(Unit),
+    Restart(Unit),
+    Enable(Unit),
+    Disable(Unit),
+    /// Installed, enabled, running? (exit 3 when not running)
+    Status {
+        #[arg(long)]
+        user: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct Unit {
+    /// The systemd user service instead of the system one
+    #[arg(long)]
+    user: bool,
+}
+
+#[derive(clap::Args)]
+struct InstallArgs {
+    /// Make changes (without it only --dry-run works; nothing ever prompts)
+    #[arg(long)]
+    yes: bool,
+    /// A systemd user service in ~/.config instead of the system service (no root needed)
+    #[arg(long)]
+    user: bool,
+    /// The node's callsign with SSID, e.g. N0CALL-10 (needed for a new config)
+    #[arg(long)]
+    callsign: Option<String>,
+    #[arg(long)]
+    atlas_url: Option<String>,
+    /// rigctld host:port
+    #[arg(long)]
+    rigctld: Option<String>,
+    /// Install this pre-minted ormk_ key (copied 0600, owned by the service user)
+    #[arg(long, conflicts_with = "key_from_env")]
+    key_file: Option<PathBuf>,
+    /// Read the key from this environment variable (never pass a key as an argument)
+    #[arg(long, value_name = "VAR")]
+    key_from_env: Option<String>,
+    /// Don't start or restart the service
+    #[arg(long)]
+    no_start: bool,
+    /// Enable at boot (the default)
+    #[arg(long, overrides_with = "no_enable")]
+    enable: bool,
+    #[arg(long)]
+    no_enable: bool,
+    /// Don't start the tray at login (no GUI build exists yet: accepted, nothing to do)
+    #[arg(long)]
+    no_gui_autostart: bool,
+    /// Print every action, change nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// One JSON object on stdout (never contains the key)
+    #[arg(long)]
+    json: bool,
+    /// Install under this directory and run no commands (testing)
+    #[arg(long)]
+    root: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -153,6 +248,7 @@ fn main() {
         Cmd::Config {
             cmd: ConfigCmd::Get,
         } => ctl("config.get", Value::Null).map(|v| print!("{}", v["toml"].as_str().unwrap_or(""))),
+        Cmd::Service { cmd } => std::process::exit(service_cmd(cli.config, cmd)),
         Cmd::Config {
             cmd: ConfigCmd::Set { key, value },
         } => {
@@ -370,6 +466,58 @@ fn check_lines(path: &Path) -> (bool, Vec<String>) {
         out.push("ok    no heartbeat sent".into());
     }
     (!failed, out)
+}
+
+#[cfg(target_os = "linux")]
+fn service_cmd(config: Option<PathBuf>, cmd: ServiceCmd) -> i32 {
+    match cmd {
+        ServiceCmd::Install(a) => service::install(&service::Opts {
+            yes: a.yes,
+            user: a.user,
+            config,
+            callsign: a.callsign,
+            atlas_url: a.atlas_url,
+            rigctld: a.rigctld,
+            key_file: a.key_file,
+            key_from_env: a.key_from_env,
+            no_start: a.no_start,
+            no_enable: a.no_enable && !a.enable,
+            no_gui_autostart: a.no_gui_autostart,
+            dry_run: a.dry_run,
+            json: a.json,
+            root: a.root,
+            purge: false,
+        }),
+        ServiceCmd::Uninstall {
+            yes,
+            user,
+            purge,
+            dry_run,
+            json,
+            root,
+        } => service::uninstall(&service::Opts {
+            yes,
+            user,
+            purge,
+            dry_run,
+            json,
+            root,
+            ..Default::default()
+        }),
+        ServiceCmd::Start(u) => service::control("start", u.user, false),
+        ServiceCmd::Stop(u) => service::control("stop", u.user, false),
+        ServiceCmd::Restart(u) => service::control("restart", u.user, false),
+        ServiceCmd::Enable(u) => service::control("enable", u.user, false),
+        ServiceCmd::Disable(u) => service::control("disable", u.user, false),
+        ServiceCmd::Status { user, json } => service::control("status", user, json),
+    }
+}
+
+/// shortcut: Windows (a real Windows Service) and macOS come later.
+#[cfg(not(target_os = "linux"))]
+fn service_cmd(_config: Option<PathBuf>, _cmd: ServiceCmd) -> i32 {
+    eprintln!("`service` is not implemented yet on this OS (Linux systemd only)");
+    EXIT_NO_DAEMON
 }
 
 /// Talk to the running beacon; without one, say how to start it (exit code 3).

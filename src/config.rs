@@ -213,11 +213,21 @@ const PROTECTED: [&str; 3] = ["atlas.url", "atlas.issuer", "atlas.key_file"];
 /// Set dotted keys (`beacon.report_frequency`, `node.0.channel.1.host`) in a config text, then
 /// validate the result. Comments are not kept (the caller keeps a `.bak`).
 pub fn set_keys(text: &str, set: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+    set_keys_as(text, set, true)
+}
+
+/// `set_keys` for the installer, which runs as the config's owner and may set the protected keys.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn set_keys_as(
+    text: &str,
+    set: &serde_json::Map<String, serde_json::Value>,
+    protect: bool,
+) -> Result<String> {
     let mut doc: toml::Table = text
         .parse()
         .map_err(|e: toml::de::Error| anyhow::anyhow!("current config: {}", e.message()))?;
     for (k, v) in set {
-        if PROTECTED.contains(&k.as_str()) {
+        if protect && PROTECTED.contains(&k.as_str()) {
             bail!("{k} can't be changed over the control socket; edit the file");
         }
         let v = toml::Value::try_from(v).map_err(|e| anyhow::anyhow!("{k}: {e}"))?;

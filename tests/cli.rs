@@ -307,3 +307,199 @@ fn control_commands_against_a_running_beacon() {
         "no extra heartbeats from control commands"
     );
 }
+
+// ------------------------------------------------------------------ service install (fake root only)
+
+#[cfg(target_os = "linux")]
+fn svc(root: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    // The target's own paths; --root maps them under the fake root.
+    let out = Command::new(env!("CARGO_BIN_EXE_openrms-beacon"))
+        .args(args)
+        .arg("--root")
+        .arg(root)
+        .env("HOME", "/home/sysop")
+        .env("XDG_CONFIG_HOME", "/home/sysop/.config")
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("BEACON_TEST_KEY", "ormk_hdr.cli-secret-key.sig")
+        .env_remove("ORMK_KEY")
+        .env_remove("OPENRMS_BEACON_CONFIG")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn fake_root(name: &str) -> PathBuf {
+    let r = std::env::temp_dir().join(format!("beacon-cli-svc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&r);
+    std::fs::create_dir_all(r.join("etc")).unwrap();
+    r
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_is_headless_idempotent_and_never_shows_the_key() {
+    let r = fake_root("sys");
+    let install = [
+        "service",
+        "install",
+        "--yes",
+        "--callsign",
+        "N0CALL-10",
+        "--key-from-env",
+        "BEACON_TEST_KEY",
+        "--json",
+    ];
+    let mut all = String::new();
+    // Dry run: exact actions, nothing written.
+    let (code, out, err) = svc(
+        &r,
+        &[
+            "service",
+            "install",
+            "--dry-run",
+            "--callsign",
+            "N0CALL-10",
+            "--key-from-env",
+            "BEACON_TEST_KEY",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains(
+            "would   write /var/lib/openrms-beacon/key (600 openrms-beacon) [the key; not shown]"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("run useradd --system"), "{out}");
+    assert_eq!(std::fs::read_dir(&r).unwrap().count(), 1);
+    all += &(out + &err);
+    // Install, as JSON.
+    let (code, out, err) = svc(&r, &install);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (v["ok"].clone(), v["changed"].clone(), v["key"].clone()),
+        (true.into(), true.into(), "present".into())
+    );
+    assert!(
+        v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["action"] == "run" && s["skipped"].is_string())
+    );
+    all += &(out + &err);
+    // Re-run: nothing changes.
+    let (code, out, err) = svc(&r, &install);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["changed"], false, "{out}");
+    all += &(out + &err);
+    // Uninstall needs --yes; then purges.
+    assert_eq!(svc(&r, &["service", "uninstall", "--purge"]).0, 2);
+    let (code, out, err) = svc(&r, &["service", "uninstall", "--yes", "--purge"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!r.join("etc/openrms-beacon").exists() && !r.join("var/lib/openrms-beacon").exists());
+    all += &(out + &err);
+    assert!(!all.contains("cli-secret-key"), "key leaked: {all}");
+    std::fs::remove_dir_all(&r).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_refuses_without_yes_or_required_flags() {
+    let r = fake_root("refuse");
+    let (code, out, _) = svc(&r, &["service", "install", "--callsign", "N0CALL-10"]);
+    assert_eq!(code, 2, "no --yes: refused, never a prompt: {out}");
+    let (code, out, _) = svc(&r, &["service", "install", "--yes", "--json"]);
+    assert_eq!(code, 2);
+    assert!(out.contains("--callsign"), "{out}");
+    let (code, _, _) = svc(
+        &r,
+        &[
+            "service",
+            "install",
+            "--yes",
+            "--callsign",
+            "X",
+            "--key-from-env",
+            "NOT_SET_ANYWHERE",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert_eq!(
+        std::fs::read_dir(&r).unwrap().count(),
+        1,
+        "refusals write nothing"
+    );
+    std::fs::remove_dir_all(&r).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_user_mode() {
+    let r = fake_root("user");
+    let (code, out, err) = svc(
+        &r,
+        &[
+            "service",
+            "install",
+            "--yes",
+            "--user",
+            "--callsign",
+            "N0CALL-10",
+            "--key-from-env",
+            "BEACON_TEST_KEY",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let conf = r.join("home/sysop/.config");
+    let unit = std::fs::read_to_string(conf.join("systemd/user/openrms-beacon.service")).unwrap();
+    assert!(
+        unit.contains("WantedBy=default.target")
+            && unit.contains("/home/sysop/.config/openrms-beacon/beacon.toml run"),
+        "{unit}"
+    );
+    assert!(!unit.contains("User="));
+    let key = conf.join("openrms-beacon/key");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(out.contains("systemctl --user"), "{out}");
+    assert!(
+        !r.join("etc/polkit-1").exists() && !r.join("usr").exists(),
+        "no system files in user mode"
+    );
+    assert!(!out.contains("cli-secret-key") && !err.contains("cli-secret-key"));
+    std::fs::remove_dir_all(&r).unwrap();
+}
+
+/// Without --root and without root privileges the system install refuses before doing anything.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_system_install_needs_root() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return; // never risk a real install when the tests run as root
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_openrms-beacon"))
+        .args([
+            "service",
+            "install",
+            "--yes",
+            "--callsign",
+            "N0CALL-10",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("needs root"));
+}
