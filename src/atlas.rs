@@ -33,6 +33,9 @@ pub struct Gateway {
     pub source: String,
     #[serde(default)]
     pub channels_read_only: bool,
+    /// The sysop-declared state (maintenance/offline), null when none.
+    #[serde(default)]
+    pub declared: Value,
 }
 
 pub struct Client {
@@ -83,6 +86,52 @@ impl Client {
         Ok(body.gateways)
     }
 
+    /// Declare the gateway down (`maintenance` or `offline`), with an optional note and end time
+    /// (RFC 3339; Atlas defaults to 72 h). Returns Atlas's `declared`.
+    pub fn set_state(
+        &self,
+        id: &str,
+        state: &str,
+        note: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Value, Fail> {
+        let mut body = serde_json::json!({ "state": state });
+        if let Some(n) = note {
+            body["note"] = n.into();
+        }
+        if let Some(u) = until {
+            body["until"] = u.into();
+        }
+        let r = self
+            .auth(self.agent.put(&self.state_url(id)))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+            .map_err(fail)?;
+        declared(r)
+    }
+
+    /// Back on the air. Succeeds when nothing is declared too.
+    pub fn clear_state(&self, id: &str) -> Result<Value, Fail> {
+        declared(
+            self.auth(self.agent.delete(&self.state_url(id)))
+                .call()
+                .map_err(fail)?,
+        )
+    }
+
+    /// The declared state, from GET /me/gateways (there is no GET on /state).
+    pub fn get_state(&self, id: &str) -> Result<Value, Fail> {
+        self.my_gateways()?
+            .into_iter()
+            .find(|g| g.id == id)
+            .map(|g| g.declared)
+            .ok_or_else(|| Fail::Status(404, format!("gateway {id} is not among yours"), None))
+    }
+
+    fn state_url(&self, id: &str) -> String {
+        format!("{}/api/v1/me/gateways/{id}/state", self.base)
+    }
+
     /// POST the heartbeat; Ok holds the response `warnings`.
     pub fn heartbeat(&self, id: &str, body: &Value) -> Result<Vec<String>, Fail> {
         let url = format!("{}/api/v1/gateways/{id}/heartbeat", self.base);
@@ -114,6 +163,13 @@ pub fn fail(e: ureq::Error) -> Fail {
         }
         e => Fail::Transport(e.to_string()),
     }
+}
+
+fn declared(r: ureq::Response) -> Result<Value, Fail> {
+    let v: Value = r
+        .into_json()
+        .map_err(|e| Fail::Transport(format!("bad state reply: {e}")))?;
+    Ok(v["declared"].clone())
 }
 
 /// Seconds to wait after a 429: the header when it is a sane integer, else 5 minutes.
@@ -194,6 +250,11 @@ impl Limiter {
     fn change_cap(&self) -> usize {
         let periodic = (HOUR.as_secs() / self.every.as_secs().max(1)) as usize;
         CHANGE_CAP.min(HOURLY_CAP.saturating_sub(periodic))
+    }
+
+    /// After a reload: the new period applies from the next beat; history and backoff stay.
+    pub fn set_every(&mut self, every: Duration) {
+        self.every = every;
     }
 
     pub fn due(&mut self, now: Instant, changed: bool) -> bool {
@@ -337,6 +398,7 @@ mod tests {
             callsign: call.into(),
             source: source.into(),
             channels_read_only: source == "winlink",
+            declared: Value::Null,
         };
         let gws = vec![
             g("a", "N0CALL-10", "openrms"),

@@ -139,6 +139,16 @@ impl MockAtlas {
         let (url, requests) = serve(move |r| {
             if r.method == "GET" && r.path == "/api/v1/me/gateways" {
                 reply(200, &gws)
+            } else if r.path.ends_with("/state") && r.method == "PUT" {
+                let b: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                let declared = serde_json::json!({"state": b["state"], "note": b["note"].as_str().unwrap_or(""),
+                    "until": b["until"].as_str().unwrap_or("2026-12-12T00:00:00Z"), "at": "2026-12-09T00:00:00Z", "by": "owner"});
+                reply(
+                    200,
+                    &serde_json::json!({ "declared": declared }).to_string(),
+                )
+            } else if r.path.ends_with("/state") && r.method == "DELETE" {
+                reply(200, r#"{"declared":null}"#)
             } else if r.method == "POST" && r.path.ends_with("/heartbeat") {
                 replies.lock().unwrap().pop_front().unwrap_or(reply(
                     200,
