@@ -23,6 +23,9 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --locked --features procs -- -D warnings  # optional feature, not released
       - run: cargo test --locked
+      - name: shellcheck install.sh
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh
 
   # Sysops often build with their distro's rustc (Debian 13: 1.85.1). Cargo.lock must resolve to
   # crates that build there; this job keeps it that way.

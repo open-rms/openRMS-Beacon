@@ -1,7 +1,8 @@
 # Release on a v* tag: one archive per target plus sha256sums.txt. Unsigned for v0.1.
 #   openrms-beacon-<ver>-<os>-<arch>.tar.gz (Linux) / .zip (Windows), each holding
 #   openrms-beacon-<ver>-<os>-<arch>/ with the binary, LICENSE, README.md, beacon.example.toml, packaging/.
-# Linux targets are static musl builds via cargo-zigbuild; armv6 and riscv64 are best effort.
+# Linux targets are static musl builds via cargo-zigbuild (no arm runner or cross needed; they run
+# on any glibc or musl distro, e.g. Debian 13 on a Pi 5); armv6 and riscv64 are best effort.
 # cargo test runs natively on Linux and Windows first; publish waits for it.
 name: release
 
@@ -68,7 +69,7 @@ jobs:
           exe=""; [ "${{ matrix.os }}" = windows ] && exe=".exe"
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/openrms-beacon$exe" "dist/$name/"
-          cp -r LICENSE README.md beacon.example.toml packaging "dist/$name/"
+          cp -r LICENSE README.md beacon.example.toml packaging install.sh "dist/$name/"
           cd dist
           if [ "${{ matrix.os }}" = windows ]; then 7z a "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
           rm -rf "$name"
@@ -82,12 +83,14 @@ jobs:
     needs: [test, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: rel
           merge-multiple: true
       - name: Checksums
-        run: cd rel && sha256sum * > sha256sums.txt && cat sha256sums.txt
+        # install.sh ships as its own asset too; it fetches linux-<arch>.tar.gz + sha256sums.txt.
+        run: cp install.sh rel/ && cd rel && sha256sum * > sha256sums.txt && cat sha256sums.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: rel/*

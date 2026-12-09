@@ -503,3 +503,138 @@ fn real_system_install_needs_root() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stdout).contains("needs root"));
 }
+
+// ------------------------------------------------------------------ install.sh against a local fake release
+
+#[cfg(target_os = "linux")]
+fn have(tool: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {tool}"))
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn install_sh(args: &[&str], root: &std::path::Path) -> std::process::Output {
+    Command::new("sh")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+        .args(args)
+        .env("BEACON_TEST_KEY", "ormk_hdr.sh-secret-key.sig")
+        .env("HOME", root.join("home"))
+        .env_remove("ORMK_KEY")
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_sh_verifies_the_checksum_then_installs() {
+    if !(have("curl") && have("tar") && (have("sha256sum") || have("shasum"))) {
+        return; // the script's own tools are missing here
+    }
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => return,
+    };
+    let base = fake_root("sh");
+    // A release laid out as release.yml makes it: v<ver>/<asset>.tar.gz + v<ver>/sha256sums.txt.
+    let (ver, name) = ("9.9.9", format!("openrms-beacon-9.9.9-linux-{arch}"));
+    let rel = base.join("rel/v9.9.9");
+    std::fs::create_dir_all(rel.join(&name)).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_openrms-beacon"),
+        rel.join(&name).join("openrms-beacon"),
+    )
+    .unwrap();
+    let tar = Command::new("tar")
+        .current_dir(&rel)
+        .args(["czf", &format!("{name}.tar.gz"), &name])
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    std::fs::remove_dir_all(rel.join(&name)).unwrap();
+    let sums = Command::new("sh")
+        .current_dir(&rel)
+        .arg("-c")
+        .arg("sha256sum *.tar.gz > sha256sums.txt")
+        .status()
+        .unwrap();
+    assert!(sums.success());
+
+    let fake = base.join("root");
+    std::fs::create_dir_all(fake.join("etc")).unwrap();
+    let bin = base.join("bin");
+    let url = format!("file://{}", base.join("rel").display());
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = ["--version", ver, "--base-url", &url, "--bin-dir"]
+            .map(String::from)
+            .to_vec();
+        v.push(bin.display().to_string());
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let pass = [
+        "--root",
+        fake.to_str().unwrap(),
+        "--callsign",
+        "N0CALL-10",
+        "--key-from-env",
+        "BEACON_TEST_KEY",
+        "--json",
+    ];
+    let a = args(&pass);
+    let out = install_sh(&a.iter().map(String::as_str).collect::<Vec<_>>(), &base);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("checksum ok"), "{stdout}");
+    assert!(bin.join("openrms-beacon").exists());
+    assert!(
+        fake.join("etc/openrms-beacon/beacon.toml").exists(),
+        "service install ran with the passed flags"
+    );
+    assert!(!stdout.contains("sh-secret-key") && !stderr.contains("sh-secret-key"));
+
+    // A tampered archive: refused, the installed binary untouched, nothing new installed.
+    std::fs::remove_file(bin.join("openrms-beacon")).unwrap();
+    let asset = rel.join(format!("{name}.tar.gz"));
+    let mut bytes = std::fs::read(&asset).unwrap();
+    let n = bytes.len();
+    bytes[n / 2] ^= 0xff;
+    std::fs::write(&asset, bytes).unwrap();
+    let a = args(&["--no-service"]);
+    let out = install_sh(&a.iter().map(String::as_str).collect::<Vec<_>>(), &base);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !bin.join("openrms-beacon").exists(),
+        "nothing installed from a bad download"
+    );
+
+    // Offline: --from-file, no download at all.
+    let out = install_sh(
+        &[
+            "--from-file",
+            env!("CARGO_BIN_EXE_openrms-beacon"),
+            "--bin-dir",
+            bin.to_str().unwrap(),
+            "--no-service",
+        ],
+        &base,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(bin.join("openrms-beacon").exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}
