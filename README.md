@@ -46,7 +46,8 @@ Download the archive for your system from the GitHub release, check it against
 - **Windows**: SmartScreen may say "Windows protected your PC": **More info → Run anyway**.
   See `packaging/windows/README.md`.
 
-Or build it: `cargo build --release` (Rust stable plus a C compiler: rustls uses `ring`, which has
+Or build it: `cargo build --release --locked` (Rust **1.85 or newer**, so Debian 13's packaged
+`rustc` works; keep `--locked`, since newer versions of some dependencies need a newer Rust. Plus a C compiler: rustls uses `ring`, which has
 some C; the release builds use MSVC on Windows and `cargo zigbuild` for Linux).
 
 ## Key
