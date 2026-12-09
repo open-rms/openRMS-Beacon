@@ -147,9 +147,9 @@ impl Beacon {
     }
 
     fn tick(&mut self, now: Instant) {
-        if let Some(r) = &mut self.renewer
-            && let Some(k) = r.tick(now, unix_now() as i64, self.client.key())
-        {
+        let renewed =
+            (self.renewer.as_mut()).and_then(|r| r.tick(now, unix_now() as i64, self.client.key()));
+        if let Some(k) = renewed {
             self.client.set_key(k);
         }
         self.detect(now);

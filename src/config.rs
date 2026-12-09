@@ -179,9 +179,7 @@ impl Config {
                     MODEMS.join(", ")
                 );
             }
-            if let Some(h) = &c.host
-                && host_port(h).is_none()
-            {
+            if let Some(h) = c.host.as_ref().filter(|h| host_port(h).is_none()) {
                 bail!("channel host {h:?} must be host:port");
             }
         }

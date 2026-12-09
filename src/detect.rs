@@ -262,9 +262,7 @@ pub fn run_with_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<
 #[cfg(feature = "procs")]
 pub fn running_modems() -> BTreeSet<&'static str> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let Ok(mut sys) = System::new() else {
-        return BTreeSet::new();
-    };
+    let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     sys.processes()
         .values()
