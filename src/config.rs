@@ -206,6 +206,93 @@ impl Config {
     }
 }
 
+/// Where the key goes and who mints it: never changed over the control socket, so a member of the
+/// beacon's group can't point the key at another server (edit the file as its owner instead).
+const PROTECTED: [&str; 3] = ["atlas.url", "atlas.issuer", "atlas.key_file"];
+
+/// Set dotted keys (`beacon.report_frequency`, `node.0.channel.1.host`) in a config text, then
+/// validate the result. Comments are not kept (the caller keeps a `.bak`).
+pub fn set_keys(text: &str, set: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+    let mut doc: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| anyhow::anyhow!("current config: {}", e.message()))?;
+    for (k, v) in set {
+        if PROTECTED.contains(&k.as_str()) {
+            bail!("{k} can't be changed over the control socket; edit the file");
+        }
+        let v = toml::Value::try_from(v).map_err(|e| anyhow::anyhow!("{k}: {e}"))?;
+        let parts: Vec<&str> = k.split('.').collect();
+        set_path(&mut doc, &parts, v).with_context(|| format!("setting {k}"))?;
+    }
+    let out = toml::to_string(&doc)?;
+    Config::parse(&out)?;
+    Ok(out)
+}
+
+fn set_path(t: &mut toml::Table, parts: &[&str], v: toml::Value) -> Result<()> {
+    let (first, rest) = parts.split_first().context("empty key")?;
+    if rest.is_empty() {
+        t.insert(first.to_string(), v);
+        return Ok(());
+    }
+    let next = t
+        .entry(first.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    set_value(next, rest, v)
+}
+
+fn set_value(cur: &mut toml::Value, parts: &[&str], v: toml::Value) -> Result<()> {
+    match cur {
+        toml::Value::Table(t) => set_path(t, parts, v),
+        toml::Value::Array(a) => {
+            let i: usize = parts[0].parse().context("expected an index")?;
+            let item = a.get_mut(i).with_context(|| format!("no item {i}"))?;
+            if parts.len() == 1 {
+                *item = v;
+                Ok(())
+            } else {
+                set_value(item, &parts[1..], v)
+            }
+        }
+        _ => bail!("{} is not a table", parts[0]),
+    }
+}
+
+/// A full replacement text for `old`: valid, and the protected fields unchanged.
+pub fn check_replacement(old: &str, new: &str) -> Result<()> {
+    let (a, b) = (Config::parse(old)?, Config::parse(new)?);
+    if (&a.atlas.url, &a.atlas.issuer, &a.atlas.key_file)
+        != (&b.atlas.url, &b.atlas.issuer, &b.atlas.key_file)
+    {
+        bail!(
+            "{} can't be changed over the control socket; edit the file",
+            PROTECTED.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Replace the config file atomically: temp file with the old file's permissions, the old text
+/// kept as `<file>.bak`, then rename.
+pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("toml.tmp");
+    let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
+    let mut f =
+        std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    if let Some(p) = perms {
+        std::fs::set_permissions(&tmp, p)?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if path.exists() {
+        std::fs::copy(path, path.with_extension("toml.bak"))
+            .with_context(|| format!("backing up {}", path.display()))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
 /// `host:port` (IPv6 as `[::1]:8300`) split into host and port.
 pub fn host_port(s: &str) -> Option<(&str, u16)> {
     let (h, p) = s.trim().rsplit_once(':')?;
@@ -420,6 +507,71 @@ mod tests {
             Config::parse("[atlas]\nurl = = \"x\"\n").unwrap_err()
         );
         assert!(e.contains("line 2"), "{e}");
+    }
+
+    #[test]
+    fn set_keys_validates_and_protects() {
+        let set = |k: &str, v: serde_json::Value| {
+            let mut m = serde_json::Map::new();
+            m.insert(k.into(), v);
+            set_keys(MIN, &m)
+        };
+        let out = set("beacon.report_frequency", serde_json::json!(true)).unwrap();
+        assert!(Config::parse(&out).unwrap().beacon.report_frequency);
+        let out = set(
+            "node.0.id",
+            serde_json::json!("0b9b3c8e-1f0a-4d6e-9a43-5c1b2d3e4f50"),
+        )
+        .unwrap();
+        assert_eq!(Config::parse(&out).unwrap().node[0].id.len(), 36);
+        assert!(
+            set("beacon.heartbeat_s", serde_json::json!(5)).is_err(),
+            "validated"
+        );
+        assert!(set("node.3.id", serde_json::json!("x")).is_err());
+        for k in PROTECTED {
+            let e = set(k, serde_json::json!("https://evil.example")).unwrap_err();
+            assert!(e.to_string().contains("control socket"), "{e}");
+        }
+        assert!(
+            set("atlas.secret", serde_json::json!("ormk_x")).is_err(),
+            "a key never lands in the config"
+        );
+        assert!(check_replacement(MIN, &format!("[beacon]\nreport_busy = true\n{MIN}")).is_ok());
+        assert!(
+            check_replacement(
+                MIN,
+                &format!("[atlas]\nurl = \"https://evil.example\"\n{MIN}")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn atomic_config_write_keeps_a_backup() {
+        let dir = std::env::temp_dir().join(format!("beacon-cfgw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(FILE_NAME);
+        std::fs::write(&p, MIN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        write_atomic(&p, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("beacon.toml.bak")).unwrap(),
+            MIN
+        );
+        assert!(!dir.join("beacon.toml.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o640, "permissions kept");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
