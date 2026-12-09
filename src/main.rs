@@ -8,6 +8,7 @@ macro_rules! log {
 mod atlas;
 mod config;
 mod detect;
+mod keys;
 mod rig;
 
 use anyhow::{Result, bail};
@@ -42,6 +43,8 @@ enum Cmd {
     Run,
     /// Check config, key, rigctld and Atlas without sending a heartbeat
     Check,
+    /// Sign in with openRMS Accounts (device code) and save a new Atlas key to key_file
+    Login,
 }
 
 fn main() {
@@ -49,6 +52,7 @@ fn main() {
     let r = match cli.cmd {
         Cmd::Run => run(cli.config),
         Cmd::Check => check(cli.config),
+        Cmd::Login => login(cli.config),
     };
     if let Err(e) = r {
         log!("error: {e:#}");
@@ -72,6 +76,7 @@ struct Beacon {
     detect_lines: Vec<String>,
     /// `detected` for heartbeats; None when not reported.
     detected: Option<Vec<Value>>,
+    renewer: Option<keys::Renewer>,
 }
 
 impl Beacon {
@@ -89,6 +94,7 @@ impl Beacon {
             last_detect: None,
             detect_lines: Vec::new(),
             detected: None,
+            renewer: None,
         }
     }
 
@@ -141,6 +147,11 @@ impl Beacon {
     }
 
     fn tick(&mut self, now: Instant) {
+        if let Some(r) = &mut self.renewer
+            && let Some(k) = r.tick(now, unix_now() as i64, self.client.key())
+        {
+            self.client.set_key(k);
+        }
         self.detect(now);
         let report = self.cfg.beacon.report_frequency;
         let poll_every = Duration::from_secs(self.cfg.rig.poll_s);
@@ -248,21 +259,25 @@ fn current_modem(node: &Node, freq: Option<u64>) -> Option<&str> {
         .then_some(first.modem.as_str())
 }
 
-fn load(cli: Option<PathBuf>) -> Result<(Config, Client, String)> {
+/// Config, Atlas client, a description for logs, and the key file (None: ORMK_KEY).
+fn load(cli: Option<PathBuf>) -> Result<(Config, Client, String, Option<PathBuf>)> {
     let path = config::find(cli)?;
     let cfg = Config::load(&path)?;
     let (key, key_file) = config::read_key(&path, &cfg.atlas.key_file)?;
-    let from = key_file.map_or("ORMK_KEY".into(), |p| p.display().to_string());
+    let from = key_file
+        .as_ref()
+        .map_or("ORMK_KEY".into(), |p| p.display().to_string());
     let client = Client::new(cfg.atlas_url(), key);
     Ok((
         cfg,
         client,
         format!("config {}, key from {from}", path.display()),
+        key_file,
     ))
 }
 
 fn run(cli: Option<PathBuf>) -> Result<()> {
-    let (cfg, client, what) = load(cli)?;
+    let (cfg, client, what, key_file) = load(cli)?;
     log!(
         "{} starting: {what}, atlas {}",
         atlas::SOFTWARE,
@@ -291,7 +306,9 @@ fn run(cli: Option<PathBuf>) -> Result<()> {
         }
     );
     let id = resolve_id(&cfg, &client)?;
+    let renewer = keys::Renewer::new(cfg.issuer(), key_file);
     let mut b = Beacon::new(cfg, client, id);
+    b.renewer = Some(renewer);
     loop {
         b.tick(Instant::now());
         std::thread::sleep(Duration::from_secs(1));
@@ -335,7 +352,7 @@ fn resolve_id(cfg: &Config, client: &Client) -> Result<String> {
 }
 
 fn check(cli: Option<PathBuf>) -> Result<()> {
-    let (cfg, client, what) = load(cli)?;
+    let (cfg, client, what, _) = load(cli)?;
     println!("ok    {what}");
     let mut failed = false;
     let report = cfg.beacon.report_frequency;
@@ -396,11 +413,61 @@ fn check(cli: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Device flow with openRMS Accounts, then mint a renewable Atlas key and save it (0600,
+/// atomically). Prints the code to enter; never the token or the key.
+fn login(cli: Option<PathBuf>) -> Result<()> {
+    let path = config::find(cli)?;
+    let cfg = Config::load(&path)?;
+    let key_path = config::key_path(&path, &cfg.atlas.key_file);
+    // Before asking anyone to approve anything: can the key be saved?
+    let pending = keys::prepare(&key_path)
+        .map_err(|e| anyhow::anyhow!("can't write the key file {}: {e}", key_path.display()))?;
+    let agent = keys::agent();
+    let ep = keys::discover(&agent, cfg.issuer())?;
+    let dc = keys::device_code(&agent, &ep)?;
+    println!("To link this beacon to your openRMS account, open:\n");
+    println!("    {}\n", dc.verification_uri);
+    println!("and enter the code  {}", dc.user_code);
+    if let Some(u) = &dc.verification_uri_complete {
+        println!("(or open {u})");
+    }
+    println!(
+        "\nWaiting for approval (the code is valid for {} min)...",
+        dc.expires_in / 60
+    );
+    let token = keys::poll(&agent, &ep, &dc, &mut std::thread::sleep)?;
+    let name = format!("openRMS Beacon {}", cfg.node[0].callsign.trim());
+    let key = keys::mint(&agent, cfg.issuer(), &token, cfg.atlas_url(), &name)?;
+    pending
+        .commit(&key)
+        .map_err(|e| anyhow::anyhow!("saving the key to {}: {e}", key_path.display()))?;
+    let c = keys::claims(&key).unwrap_or_default();
+    println!(
+        "ok    key \"{name}\" saved to {} (expires {}{})",
+        key_path.display(),
+        utc(c.exp.max(0) as u64),
+        if c.renewable {
+            "; `run` renews it before then"
+        } else {
+            "; NOT renewable: run login again before then"
+        }
+    );
+    if std::env::var("ORMK_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        println!("note  ORMK_KEY is set and wins over the key file; unset it to use the new key");
+    }
+    println!("next  openrms-beacon check");
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// RFC 3339 UTC, seconds (std has no date formatting; civil-from-days, H. Hinnant).
 fn utc_now() -> String {
-    utc(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()))
+    utc(unix_now())
 }
 
 fn utc(secs: u64) -> String {

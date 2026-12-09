@@ -55,6 +55,15 @@ impl Client {
         }
     }
 
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// After a renewal: every later request uses the new key.
+    pub fn set_key(&mut self, key: String) {
+        self.key = key;
+    }
+
     fn auth(&self, r: ureq::Request) -> ureq::Request {
         r.set("Authorization", &format!("Bearer {}", self.key))
     }
@@ -92,7 +101,7 @@ impl Client {
     }
 }
 
-fn fail(e: ureq::Error) -> Fail {
+pub fn fail(e: ureq::Error) -> Fail {
     match e {
         ureq::Error::Status(code, r) => {
             let retry = (code == 429).then(|| retry_after(r.header("Retry-After")));

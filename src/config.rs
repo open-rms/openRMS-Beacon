@@ -202,6 +202,10 @@ impl Config {
     pub fn atlas_url(&self) -> &str {
         self.atlas.url.trim_end_matches('/')
     }
+
+    pub fn issuer(&self) -> &str {
+        self.atlas.issuer.trim_end_matches('/')
+    }
 }
 
 /// `host:port` (IPv6 as `[::1]:8300`) split into host and port.
@@ -356,7 +360,7 @@ mod tests {
         assert!(!c.beacon.report_frequency && !c.beacon.report_busy && !c.beacon.report_detected);
         assert!(!c.detect.enabled && !c.detect.processes);
         assert_eq!(c.detect.interval_s, 60);
-        assert_eq!(c.atlas.issuer, "https://auth.openrms.dev");
+        assert_eq!(c.issuer(), "https://auth.openrms.dev");
         assert_eq!(c.node[0].id, "");
     }
 

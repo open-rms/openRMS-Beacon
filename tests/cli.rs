@@ -134,3 +134,79 @@ fn run_looks_up_the_id_and_beats_without_leaking_the_key() {
             .all(|l| l == "+f\n")
     );
 }
+
+#[test]
+fn login_saves_a_private_key_and_prints_no_secrets() {
+    let (acc, atlas) = (
+        mock::MockAccounts::start(1),
+        MockAtlas::start(&mock::gateways_json()),
+    );
+    acc.token_replies
+        .lock()
+        .unwrap()
+        .push_back(mock::MockAccounts::error(400, "authorization_pending"));
+    let dir = std::env::temp_dir().join(format!("beacon-cli-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("beacon.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[atlas]\nurl = \"{}\"\nissuer = \"{}\"\n[[node]]\ncallsign = \"N0CALL-10\"\n",
+            atlas.url, acc.url
+        ),
+    )
+    .unwrap();
+    let out = beacon(&cfg, "login").output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(mock::USER_CODE) && stdout.contains("/device"),
+        "{stdout}"
+    );
+    let all = format!("{stdout}{stderr}");
+    let key_body = acc.minted.trim_start_matches("ormk_");
+    for secret in [mock::DEVICE_CODE, mock::ACCESS_TOKEN, key_body] {
+        assert!(!all.contains(secret), "leaked {secret}: {all}");
+    }
+    let key = dir.join("key");
+    assert_eq!(std::fs::read_to_string(&key).unwrap().trim(), acc.minted);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let reqs = acc.requests.lock().unwrap().clone();
+    let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/.well-known/openid-configuration",
+            "/api/auth/device/code",
+            "/api/auth/oauth2/token",
+            "/api/auth/oauth2/token",
+            "/api/v1/keys"
+        ]
+    );
+    assert!(
+        reqs[4].body.contains(&format!("\"aud\":\"{}\"", atlas.url)),
+        "{}",
+        reqs[4].body
+    );
+    // Then `check` uses the new key with the (mock) Atlas.
+    let out = beacon(&cfg, "check").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        atlas.requests.lock().unwrap()[0].auth,
+        format!("Bearer {}", acc.minted)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

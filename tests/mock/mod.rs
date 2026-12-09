@@ -67,81 +67,85 @@ pub struct MockAtlas {
     pub beat_replies: Arc<Mutex<VecDeque<Reply>>>,
 }
 
+fn reply(status: u16, body: &str) -> Reply {
+    Reply {
+        status,
+        headers: vec![],
+        body: body.into(),
+    }
+}
+
+/// A minimal HTTP/1.1 server on localhost: one request per connection, every request recorded.
+pub fn serve(handler: impl Fn(&Req) -> Reply + Send + 'static) -> (String, Arc<Mutex<Vec<Req>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let reqs = requests.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(s);
+            let mut first = String::new();
+            if r.read_line(&mut first).is_err() {
+                continue;
+            }
+            let mut parts = first.split_whitespace();
+            let (method, path) = (
+                parts.next().unwrap_or("").to_string(),
+                parts.next().unwrap_or("").to_string(),
+            );
+            let (mut len, mut auth) = (0usize, String::new());
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+                match k.to_ascii_lowercase().as_str() {
+                    "content-length" => len = v.trim().parse().unwrap_or(0),
+                    "authorization" => auth = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let req = Req {
+                method,
+                path,
+                auth,
+                body: String::from_utf8_lossy(&body).to_string(),
+            };
+            let reply = handler(&req);
+            reqs.lock().unwrap().push(req);
+            let mut out = format!(
+                "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                reply.status,
+                reply.body.len()
+            );
+            for (k, v) in &reply.headers {
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
+            out.push_str("\r\n");
+            out.push_str(&reply.body);
+            let _ = r.get_mut().write_all(out.as_bytes());
+        }
+    });
+    (url, requests)
+}
+
 impl MockAtlas {
     pub fn start(gateways_json: &str) -> MockAtlas {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", l.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
         let beat_replies = Arc::new(Mutex::new(VecDeque::new()));
-        let (reqs, replies, gws) = (
-            requests.clone(),
-            beat_replies.clone(),
-            gateways_json.to_string(),
-        );
-        thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                let mut r = BufReader::new(s);
-                let mut first = String::new();
-                if r.read_line(&mut first).is_err() {
-                    continue;
-                }
-                let mut parts = first.split_whitespace();
-                let (method, path) = (
-                    parts.next().unwrap_or("").to_string(),
-                    parts.next().unwrap_or("").to_string(),
-                );
-                let (mut len, mut auth) = (0usize, String::new());
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
-                        break;
-                    }
-                    let (k, v) = h.split_once(':').unwrap_or((&h, ""));
-                    match k.to_ascii_lowercase().as_str() {
-                        "content-length" => len = v.trim().parse().unwrap_or(0),
-                        "authorization" => auth = v.trim().to_string(),
-                        _ => {}
-                    }
-                }
-                let mut body = vec![0; len];
-                let _ = r.read_exact(&mut body);
-                let body = String::from_utf8_lossy(&body).to_string();
-                let reply = if method == "GET" && path == "/api/v1/me/gateways" {
-                    Reply {
-                        status: 200,
-                        headers: vec![],
-                        body: gws.clone(),
-                    }
-                } else if method == "POST" && path.ends_with("/heartbeat") {
-                    replies.lock().unwrap().pop_front().unwrap_or(Reply {
-                        status: 200,
-                        headers: vec![],
-                        body: r#"{"ok":true,"at":"2026-12-09T00:00:00Z","warnings":[]}"#.into(),
-                    })
-                } else {
-                    Reply {
-                        status: 404,
-                        headers: vec![],
-                        body: r#"{"error":"not_found"}"#.into(),
-                    }
-                };
-                reqs.lock().unwrap().push(Req {
-                    method,
-                    path,
-                    auth,
-                    body,
-                });
-                let mut out = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    reply.status,
-                    reply.body.len()
-                );
-                for (k, v) in &reply.headers {
-                    out.push_str(&format!("{k}: {v}\r\n"));
-                }
-                out.push_str("\r\n");
-                out.push_str(&reply.body);
-                let _ = r.get_mut().write_all(out.as_bytes());
+        let (replies, gws) = (beat_replies.clone(), gateways_json.to_string());
+        let (url, requests) = serve(move |r| {
+            if r.method == "GET" && r.path == "/api/v1/me/gateways" {
+                reply(200, &gws)
+            } else if r.method == "POST" && r.path.ends_with("/heartbeat") {
+                replies.lock().unwrap().pop_front().unwrap_or(reply(
+                    200,
+                    r#"{"ok":true,"at":"2026-12-09T00:00:00Z","warnings":[]}"#,
+                ))
+            } else {
+                reply(404, r#"{"error":"not_found"}"#)
             }
         });
         MockAtlas {
@@ -169,4 +173,101 @@ pub fn gateways_json() -> String {
         r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false}},
         {{"id":"11111111-2222-3333-4444-555555555555","source":"winlink","callsign":"N0CALL-11","channelsReadOnly":true}}]}}"#
     )
+}
+
+/// Secrets the mock hands out; tests assert none of them is ever printed.
+pub const DEVICE_CODE: &str = "dc-secret-device-code";
+pub const ACCESS_TOKEN: &str = "at-secret-access-token";
+pub const USER_CODE: &str = "WDJB-MJHT";
+
+/// An `ormk_` key with these claims (unsigned: the beacon never verifies, Atlas does).
+pub fn fake_key(claims: &str) -> String {
+    use base64::Engine;
+    let enc = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+    format!(
+        "ormk_{}.{}.c2ln",
+        enc(r#"{"typ":"openrms-key+jwt","alg":"EdDSA"}"#),
+        enc(claims)
+    )
+}
+
+/// openRMS Accounts: discovery, device code, token (scripted), key minting and renewal (scripted).
+pub struct MockAccounts {
+    pub url: String,
+    pub requests: Arc<Mutex<Vec<Req>>>,
+    /// Token-endpoint replies in order; when empty, the access token.
+    pub token_replies: Arc<Mutex<VecDeque<Reply>>>,
+    /// Renewal replies in order; when empty, `renewed`.
+    pub renew_replies: Arc<Mutex<VecDeque<Reply>>>,
+    /// What POST /api/v1/keys returns.
+    pub minted: String,
+    pub renewed: String,
+}
+
+impl MockAccounts {
+    pub fn start(interval: u64) -> MockAccounts {
+        let token_replies = Arc::new(Mutex::new(VecDeque::new()));
+        let renew_replies = Arc::new(Mutex::new(VecDeque::new()));
+        let url_cell = Arc::new(Mutex::new(String::new()));
+        let (tr, rr, u) = (
+            token_replies.clone(),
+            renew_replies.clone(),
+            url_cell.clone(),
+        );
+        let keys = Arc::new(Mutex::new((String::new(), String::new())));
+        let k2 = keys.clone();
+        let (url, requests) = serve(move |r| {
+            let url = u.lock().unwrap().clone();
+            let json = |v: serde_json::Value| reply(200, &v.to_string());
+            match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/.well-known/openid-configuration") => json(serde_json::json!({
+                    "issuer": url,
+                    "device_authorization_endpoint": format!("{url}/api/auth/device/code"),
+                    "token_endpoint": format!("{url}/api/auth/oauth2/token"),
+                })),
+                ("POST", "/api/auth/device/code") => json(serde_json::json!({
+                    "device_code": DEVICE_CODE, "user_code": USER_CODE,
+                    "verification_uri": format!("{url}/device"),
+                    "verification_uri_complete": format!("{url}/device?user_code={USER_CODE}"),
+                    "interval": interval, "expires_in": 600,
+                })),
+                ("POST", "/api/auth/oauth2/token") => tr.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    json(serde_json::json!({"access_token": ACCESS_TOKEN, "token_type": "Bearer", "expires_in": 900}))
+                }),
+                ("POST", "/api/v1/keys") if r.auth == format!("Bearer {ACCESS_TOKEN}") => {
+                    json(serde_json::json!({"key": k2.lock().unwrap().0}))
+                }
+                ("POST", "/api/v1/keys/renew") => rr
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| json(serde_json::json!({"key": k2.lock().unwrap().1}))),
+                ("POST", _) => reply(401, r#"{"error":"unauthorized"}"#),
+                _ => reply(404, r#"{"error":"not_found"}"#),
+            }
+        });
+        *url_cell.lock().unwrap() = url.clone();
+        let far = 4_000_000_000i64;
+        let minted = fake_key(&format!(
+            r#"{{"iss":"{url}","jti":"minted","iat":{},"exp":{far},"renewable":true}}"#,
+            far - 90 * 86400
+        ));
+        let renewed = fake_key(&format!(
+            r#"{{"iss":"{url}","jti":"renewed","iat":{},"exp":{far},"renewable":true,"replaces":"old"}}"#,
+            far - 90 * 86400
+        ));
+        *keys.lock().unwrap() = (minted.clone(), renewed.clone());
+        MockAccounts {
+            url,
+            requests,
+            token_replies,
+            renew_replies,
+            minted,
+            renewed,
+        }
+    }
+
+    pub fn error(status: u16, error: &str) -> Reply {
+        reply(status, &format!(r#"{{"error":"{error}"}}"#))
+    }
 }
