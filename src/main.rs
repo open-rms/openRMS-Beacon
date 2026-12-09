@@ -12,6 +12,7 @@ mod detect;
 mod ipc;
 mod keys;
 mod rig;
+mod when;
 
 use anyhow::{Result, bail};
 use atlas::{Client, Fail};
@@ -72,14 +73,26 @@ enum Cmd {
         no_browser: bool,
     },
     /// The running beacon's state; or declare the gateway down/offline, or back ok
+    #[command(
+        long_about = "Without an argument: the running beacon's state and, per node, how \
+Atlas lists it (online/listed/stale/offline, and any declared state).
+
+`status down` (maintenance) or `status offline` marks the gateway down on Atlas until --until \
+(default 72 hours, at most 30 days; send it again to renew). `status ok` clears it. An openRMS \
+listing leaves the Winlink-compatible feed (Pat's list) while marked. A claimed Winlink listing \
+leaves that feed only if your callsign is verified; otherwise the mark shows on the openRMS site \
+only. Needs a key with gateways:write (`openrms-beacon login` makes one). At most 30 changes per \
+hour per key."
+    )]
     Status {
         /// down (maintenance), offline, or ok (clear); none: show the state
         #[arg(value_parser = ["down", "offline", "ok"])]
         declare: Option<String>,
-        /// One line shown on Atlas (with down/offline)
+        /// One line of plain text shown on Atlas, at most 200 characters
         #[arg(long)]
         note: Option<String>,
-        /// When the declared state ends: RFC 3339 time, or e.g. 6h, 3d (Atlas default: 72 h)
+        /// When it ends: 2026-12-12 (end of that local day), 2026-12-12T18:00 (local),
+        /// 2026-12-12T18:00:00Z / +02:00, or 6h, 3d. Default: 72 h. At most 30 days.
         #[arg(long)]
         until: Option<String>,
         /// The node's callsign (default: the first [[node]])
@@ -394,7 +407,18 @@ fn status(
     raw: bool,
 ) -> Result<()> {
     let Some(d) = declare else {
-        let v = ctl("status", Value::Null)?;
+        let v = match ipc::request("status", Value::Null) {
+            Ok(v) => v,
+            Err(ipc::CallError::Failed(e)) => bail!("{e}"),
+            Err(ipc::CallError::NoDaemon(_)) => {
+                // Atlas's side still helps: show it with the key if this user can read it.
+                if let Ok(r) = state_direct(cli, "state.get", &Value::Null) {
+                    print_atlas(&r);
+                }
+                ctl("status", Value::Null)?; // prints the hint and exits 3
+                return Ok(());
+            }
+        };
         if raw {
             println!("{}", serde_json::to_string_pretty(&v)?);
             return Ok(());
@@ -431,11 +455,22 @@ fn status(
                 n["callsign"].as_str().unwrap_or("?"),
                 n["id"].as_str().unwrap_or("?")
             );
+            if n["declaredActive"] == true {
+                println!("      the station is still marked down on Atlas");
+            }
+            match ipc::request("state.get", json!({"node": n["callsign"]})) {
+                Ok(r) => print_atlas(&r),
+                Err(ipc::CallError::Failed(e)) => println!("      atlas: {e}"),
+                Err(ipc::CallError::NoDaemon(_)) => {}
+            }
         }
         print_lines(&v["detect"]["lines"]);
         return Ok(());
     };
-    let until = until.map(|u| until_time(&u, unix_now())).transpose()?;
+    let until = until
+        .map(|u| when::until(&u, unix_now()))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let (method, mut params) = match d.as_str() {
         "ok" => ("state.clear", json!({})),
         s => (
@@ -478,6 +513,30 @@ fn status(
     Ok(())
 }
 
+/// Atlas's view of a node: listing status and the declared state.
+fn print_atlas(r: &Value) {
+    let d = &r["declared"];
+    let declared = if d.is_null() {
+        "not marked down".to_string()
+    } else {
+        format!(
+            "marked {} until {}{}",
+            d["state"].as_str().unwrap_or("?"),
+            d["until"].as_str().unwrap_or("?"),
+            d["note"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default()
+        )
+    };
+    println!(
+        "      atlas: {} listing {}, {declared}",
+        r["source"].as_str().unwrap_or("?"),
+        r["status"].as_str().unwrap_or("?")
+    );
+}
+
 fn state_direct(cli: Option<PathBuf>, method: &str, params: &Value) -> Result<Value> {
     let (cfg, client, _, _) = load(cli)?;
     let mut ids = Vec::new();
@@ -495,23 +554,6 @@ fn state_direct(cli: Option<PathBuf>, method: &str, params: &Value) -> Result<Va
     }
     let mut b = Beacon::new(cfg, client, ids);
     b.call(method, params).map_err(anyhow::Error::msg)
-}
-
-/// `--until`: an RFC 3339 time as is, or `<n>h` / `<n>d` from now.
-fn until_time(s: &str, now: u64) -> Result<String> {
-    let s = s.trim();
-    let rel = |unit: char, secs: u64| {
-        s.strip_suffix(unit)
-            .and_then(|n| n.parse::<u64>().ok())
-            .map(|n| utc(now + n * secs))
-    };
-    if let Some(t) = rel('h', 3600).or_else(|| rel('d', 86400)) {
-        return Ok(t);
-    }
-    if s.len() >= 20 && s.as_bytes().get(10) == Some(&b'T') {
-        return Ok(s.to_string());
-    }
-    bail!("--until must be an RFC 3339 time (2026-12-12T18:00:00Z) or like 6h, 3d")
 }
 
 /// Device flow with openRMS Accounts, then mint a renewable Atlas key and save it (0600,

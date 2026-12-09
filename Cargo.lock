@@ -382,6 +382,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "sysinfo",

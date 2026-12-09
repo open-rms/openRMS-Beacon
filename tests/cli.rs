@@ -225,8 +225,24 @@ fn control_commands_against_a_running_beacon() {
     let out = beacon(&cfg, "status").output().unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("openrms-beacon run"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("atlas: openrms listing online"));
+    // A bare date two days ahead (local) goes out as a full UTC timestamp.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2 * 86400;
+    let date = Command::new("date")
+        .arg("-d")
+        .arg(format!("@{secs}"))
+        .arg("+%Y-%m-%d")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|d| d.len() == 10);
+    let until = date.unwrap_or_else(|| "2d".into());
     let out = beacon(&cfg, "status")
-        .args(["down", "--note", "PA", "--until", "6h"])
+        .args(["down", "--note", "PA", "--until", &until])
         .output()
         .unwrap();
     assert!(
@@ -235,6 +251,17 @@ fn control_commands_against_a_running_beacon() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("maintenance"));
+    let put = atlas
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.method == "PUT")
+        .cloned()
+        .unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&put.body).unwrap();
+    let u = sent["until"].as_str().unwrap();
+    assert!(u.ends_with('Z') && u.len() == 20, "{until} sent as {u}");
 
     let mut child = beacon(&cfg, "run").stderr(Stdio::null()).spawn().unwrap();
     let t0 = Instant::now();
@@ -255,7 +282,11 @@ fn control_commands_against_a_running_beacon() {
     let status = run(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(v["nodes"][0]["id"], mock::GW_ID);
-    assert!(run(&["status"]).contains("last heartbeat ok"));
+    let human = run(&["status"]);
+    assert!(
+        human.contains("last heartbeat ok") && human.contains("atlas: openrms listing online"),
+        "{human}"
+    );
     assert!(run(&["logs", "-n", "100"]).contains("heartbeat ok"));
     assert!(run(&["config", "get"]).contains("N0CALL-10"));
     assert!(run(&["config", "set", "beacon.report_busy", "true"]).contains("reloaded"));

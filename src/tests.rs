@@ -665,3 +665,170 @@ fn control_socket_end_to_end() {
     }
     std::fs::remove_dir_all(&d.dir).unwrap();
 }
+
+// ------------------------------------------------------------------ declared state (final contract)
+
+fn state_beacon(atlas: &MockAtlas) -> Beacon {
+    let toml = format!(
+        "[atlas]\nurl = \"{}\"\n[[node]]\ncallsign = \"N0CALL-10\"\nid = \"{GW_ID}\"\n",
+        atlas.url
+    );
+    Beacon::new(
+        Config::parse(&toml).unwrap(),
+        Client::new(&atlas.url, KEY.into()),
+        vec![GW_ID.into()],
+    )
+}
+
+fn state_puts(atlas: &MockAtlas) -> Vec<mock::Req> {
+    atlas
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.ends_with("/state"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn declared_state_requests_follow_the_contract() {
+    let atlas = MockAtlas::start(&mock::gateways_json());
+    let mut b = state_beacon(&atlas);
+    let r = b
+        .call(
+            "state.set",
+            &json!({"state": "maintenance", "note": "PA replacement", "until": "6h"}),
+        )
+        .unwrap();
+    assert_eq!(r["declared"]["state"], "maintenance");
+    let put = &state_puts(&atlas)[0];
+    assert_eq!(
+        (put.method.as_str(), put.auth.clone()),
+        ("PUT", format!("Bearer {KEY}"))
+    );
+    let sent = body(put);
+    let until = sent["until"].as_str().unwrap();
+    assert!(
+        until.ends_with('Z') && until.len() == 20,
+        "full UTC timestamp: {until}"
+    );
+    assert_eq!(
+        sent.as_object().unwrap().len(),
+        3,
+        "no unknown fields: {sent}"
+    );
+    // Omitted note and until stay omitted (Atlas defaults to 72 h).
+    b.call("state.set", &json!({"state": "offline"})).unwrap();
+    assert_eq!(body(&state_puts(&atlas)[1]), json!({"state": "offline"}));
+    // Clear is a DELETE, idempotent.
+    for _ in 0..2 {
+        assert_eq!(
+            b.call("state.clear", &json!({})).unwrap()["declared"].clone(),
+            Value::Null
+        );
+    }
+    assert_eq!(state_puts(&atlas)[3].method, "DELETE");
+    // Read: from GET /me/gateways.
+    let g = b.call("state.get", &Value::Null).unwrap();
+    assert_eq!(
+        (
+            g["status"].clone(),
+            g["source"].clone(),
+            g["declared"].clone()
+        ),
+        (json!("online"), json!("openrms"), Value::Null)
+    );
+}
+
+#[test]
+fn declared_state_is_checked_locally_before_sending() {
+    let atlas = MockAtlas::start(&mock::gateways_json());
+    let mut b = state_beacon(&atlas);
+    let long = "x".repeat(201);
+    for (params, want) in [
+        (json!({"state": "down"}), "maintenance or offline"),
+        (
+            json!({"state": "offline", "note": "two\nlines"}),
+            "one line",
+        ),
+        (json!({"state": "offline", "note": long}), "200"),
+        (json!({"state": "offline", "until": "2020-01-01"}), "past"),
+        (json!({"state": "offline", "until": "31d"}), "30 days"),
+        (json!({"state": "offline", "until": "next week"}), "--until"),
+    ] {
+        let e = b.call("state.set", &params).unwrap_err();
+        assert!(e.contains(want), "{params}: {e}");
+    }
+    assert!(
+        state_puts(&atlas).is_empty(),
+        "nothing invalid reaches Atlas"
+    );
+    assert!(
+        b.call(
+            "state.set",
+            &json!({"state": "offline", "note": "x".repeat(200)})
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn declared_state_errors_are_explained() {
+    let atlas = MockAtlas::start(&mock::gateways_json());
+    let mut b = state_beacon(&atlas);
+    let err = |status: u16, error: &str, retry: Option<&str>| mock::Reply {
+        status,
+        headers: retry
+            .map(|r| vec![("Retry-After".to_string(), r.to_string())])
+            .unwrap_or_default(),
+        body: format!(r#"{{"error":"{error}"}}"#),
+    };
+    for (reply, want) in [
+        (err(403, "insufficient_scope", None), "gateways:write"),
+        (err(404, "not_found", None), "not one of yours"),
+        (err(429, "rate_limited", Some("120")), "try again in 120 s"),
+        (err(400, "until_too_far", None), "until_too_far"),
+    ] {
+        atlas.state_replies.lock().unwrap().push_back(reply);
+        let e = b
+            .call("state.set", &json!({"state": "offline"}))
+            .unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+    atlas
+        .state_replies
+        .lock()
+        .unwrap()
+        .push_back(err(403, "insufficient_scope", None));
+    assert!(
+        b.call("state.clear", &json!({}))
+            .unwrap_err()
+            .contains("login")
+    );
+}
+
+#[test]
+fn declared_state_active_warning_is_shown() {
+    let atlas = MockAtlas::start("{}");
+    atlas.beat_replies.lock().unwrap().push_back(Reply {
+        status: 200,
+        headers: vec![],
+        body: r#"{"ok":true,"at":"x","warnings":["declared_state_active"]}"#.into(),
+    });
+    let mut b = state_beacon(&atlas);
+    let t0 = Instant::now();
+    b.tick(t0);
+    let snap = b.snapshot.lock().unwrap().clone();
+    assert_eq!(snap["nodes"][0]["declaredActive"], true);
+    assert!(
+        log_tail(1000)
+            .iter()
+            .any(|l| l.contains("still marked down"))
+    );
+    b.tick(t0 + s(120));
+    assert_eq!(
+        b.snapshot.lock().unwrap()["nodes"][0]["declaredActive"],
+        false
+    );
+}

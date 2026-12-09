@@ -22,6 +22,8 @@ pub struct NodeState {
     sent_freq: Option<u64>,
     /// The last heartbeat attempt, for `status`.
     last: Value,
+    /// Atlas said `declared_state_active` on the last heartbeat.
+    declared_active: bool,
 }
 
 impl NodeState {
@@ -31,6 +33,7 @@ impl NodeState {
             limiter: Limiter::new(Duration::from_secs(heartbeat_s)),
             sent_freq: None,
             last: Value::Null,
+            declared_active: false,
         }
     }
 }
@@ -187,6 +190,14 @@ impl Beacon {
                     if !warnings.is_empty() {
                         log!("atlas warnings: {}", warnings.join(", "));
                     }
+                    let active = warnings.iter().any(|w| w == "declared_state_active");
+                    if active && !st.declared_active {
+                        log!(
+                            "{}: the station is still marked down on Atlas; `openrms-beacon status ok` when it is back",
+                            node.callsign
+                        );
+                    }
+                    st.declared_active = active;
                     st.last =
                         json!({"at": utc_now(), "ok": true, "sent": body, "warnings": warnings});
                     Outcome::Ok
@@ -238,7 +249,7 @@ impl Beacon {
             "rig": {"frequencyHz": freq, "error": self.rig_error},
             "detect": {"enabled": self.cfg.detect.enabled, "lines": self.detect_lines},
             "nodes": self.cfg.node.iter().zip(&self.nodes).map(|(n, s)| json!({
-                "callsign": n.callsign, "id": s.id, "lastHeartbeat": s.last,
+                "callsign": n.callsign, "id": s.id, "lastHeartbeat": s.last, "declaredActive": s.declared_active,
             })).collect::<Vec<_>>(),
         })
     }
@@ -324,36 +335,73 @@ impl Beacon {
     pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "reload" => self.reload(),
-            "state.get" | "state.set" | "state.clear" => {
+            "state.get" => {
+                let i = self.node(params)?;
+                let g = self
+                    .client
+                    .get_state(&self.nodes[i].id)
+                    .map_err(state_error)?;
+                Ok(
+                    json!({"node": self.cfg.node[i].callsign, "declared": g.declared,
+                          "status": g.status, "source": g.source,
+                          "channelsReadOnly": g.channels_read_only}),
+                )
+            }
+            "state.set" | "state.clear" => {
                 let i = self.node(params)?;
                 let id = self.nodes[i].id.clone();
-                let r = match method {
-                    "state.get" => self.client.get_state(&id),
-                    "state.clear" => self.client.clear_state(&id),
-                    _ => {
-                        let state = params["state"].as_str().unwrap_or_default();
-                        if !["maintenance", "offline"].contains(&state) {
-                            return Err("state must be maintenance or offline".into());
-                        }
-                        self.client.set_state(
-                            &id,
-                            state,
-                            params["note"].as_str(),
-                            params["until"].as_str(),
-                        )
+                let r = if method == "state.clear" {
+                    self.client.clear_state(&id)
+                } else {
+                    let state = params["state"].as_str().unwrap_or_default();
+                    if !["maintenance", "offline"].contains(&state) {
+                        return Err("state must be maintenance or offline".into());
                     }
+                    let note = params["note"].as_str().map(check_note).transpose()?;
+                    let until = params["until"]
+                        .as_str()
+                        .map(|u| crate::when::until(u, unix_now()))
+                        .transpose()?;
+                    self.client.set_state(&id, state, note, until.as_deref())
                 };
-                let declared = r.map_err(|e| format!("atlas: {e}"))?;
-                if method != "state.get" {
-                    log!(
-                        "declared state of {}: {declared}",
-                        self.cfg.node[i].callsign
-                    );
-                }
+                let declared = r.map_err(state_error)?;
+                log!(
+                    "declared state of {}: {declared}",
+                    self.cfg.node[i].callsign
+                );
                 Ok(json!({"node": self.cfg.node[i].callsign, "declared": declared}))
             }
             _ => Err(format!("unknown method {method}")),
         }
+    }
+}
+
+/// Atlas's rules for the note, checked before sending: one line, no control characters, 200 at most.
+fn check_note(n: &str) -> Result<&str, String> {
+    if n.chars().any(char::is_control) {
+        return Err("the note must be one line of plain text (no control characters)".into());
+    }
+    if n.chars().count() > 200 {
+        return Err("the note may be at most 200 characters".into());
+    }
+    Ok(n)
+}
+
+/// Atlas's state errors in words a sysop can act on.
+fn state_error(e: Fail) -> String {
+    match e {
+        Fail::Status(403, msg, _) => format!(
+            "Atlas refused ({msg}): the key lacks the gateways:write scope; run `openrms-beacon login` for a new key"
+        ),
+        Fail::Status(404, _, _) => {
+            "Atlas: gateway not found: not one of yours, or an unclaimed Winlink listing".into()
+        }
+        Fail::Status(429, _, retry) => format!(
+            "Atlas: too many state changes (30 per hour per key); try again in {} s",
+            retry.unwrap_or(300)
+        ),
+        Fail::Status(400, msg, _) => format!("Atlas refused the request: {msg}"),
+        e => format!("atlas: {e}"),
     }
 }
 

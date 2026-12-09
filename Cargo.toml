@@ -20,3 +20,6 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 [features]
 # Process-name check for [detect] processes (log only). Off by default and in release builds.
 procs = ["dep:sysinfo"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2" # already in the tree via ring/getrandom; local time for --until dates

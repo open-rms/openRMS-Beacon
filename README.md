@@ -164,10 +164,16 @@ openrms-beacon status ok              # back on the air (clears the declared sta
 `config set` keeps the old file as `beacon.toml.bak` and does not keep comments. It refuses
 `atlas.url`, `atlas.issuer` and `atlas.key_file`: where the key is sent can only be changed by
 editing the file. A reload keeps each node's heartbeat history, so it never causes extra
-heartbeats. `status down|offline|ok` uses Atlas's declared state (`gateways:write`): while it is
-active the gateway stays listed but is left out of the Winlink-compatible feed; it ends by itself
-at `--until` (Atlas default 72 hours, at most 30 days). With no beacon running these work directly
-with the key. The other commands print how to start the beacon and exit with code 3. No answer on
+heartbeats. `status down` (maintenance) / `status offline` / `status ok` set and clear Atlas's
+declared state (needs `gateways:write`; a key without it: run `login` again). An openRMS listing
+leaves the Winlink-compatible feed (Pat's list) while marked; a claimed Winlink listing leaves it
+only if your callsign is verified, otherwise the mark shows on the openRMS site only. It ends by
+itself at `--until`: a date (`2026-12-12`, the end of that local day), a local date-time
+(`2026-12-12T18:00`), one with `Z` or an offset, or `6h` / `3d`; it is sent as UTC, must be in the
+future and at most 30 days ahead (default 72 hours; send it again to renew). The note is one line,
+200 characters at most. At most 30 changes per hour per key. `status` shows how Atlas lists each
+node and whether it is marked down; heartbeats while marked log "still marked down". With no
+beacon running, `status down|offline|ok` works directly with the key. The other commands print how to start the beacon and exit with code 3. No answer on
 the socket ever contains the key.
 
 Running in the background:

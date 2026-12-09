@@ -65,9 +65,11 @@ pub struct MockAtlas {
     pub requests: Arc<Mutex<Vec<Req>>>,
     /// Replies for heartbeats, used in order; when empty, 200 with no warnings.
     pub beat_replies: Arc<Mutex<VecDeque<Reply>>>,
+    /// Replies for PUT/DELETE .../state, used in order; when empty, the normal answer.
+    pub state_replies: Arc<Mutex<VecDeque<Reply>>>,
 }
 
-fn reply(status: u16, body: &str) -> Reply {
+pub fn reply(status: u16, body: &str) -> Reply {
     Reply {
         status,
         headers: vec![],
@@ -135,10 +137,22 @@ pub fn serve(handler: impl Fn(&Req) -> Reply + Send + 'static) -> (String, Arc<M
 impl MockAtlas {
     pub fn start(gateways_json: &str) -> MockAtlas {
         let beat_replies = Arc::new(Mutex::new(VecDeque::new()));
-        let (replies, gws) = (beat_replies.clone(), gateways_json.to_string());
+        let state_replies = Arc::new(Mutex::new(VecDeque::<Reply>::new()));
+        let (replies, gws, sr) = (
+            beat_replies.clone(),
+            gateways_json.to_string(),
+            state_replies.clone(),
+        );
         let (url, requests) = serve(move |r| {
             if r.method == "GET" && r.path == "/api/v1/me/gateways" {
                 reply(200, &gws)
+            } else if let Some(x) = r
+                .path
+                .ends_with("/state")
+                .then(|| sr.lock().unwrap().pop_front())
+                .flatten()
+            {
+                x
             } else if r.path.ends_with("/state") && r.method == "PUT" {
                 let b: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
                 let declared = serde_json::json!({"state": b["state"], "note": b["note"].as_str().unwrap_or(""),
@@ -162,6 +176,7 @@ impl MockAtlas {
             url,
             requests,
             beat_replies,
+            state_replies,
         }
     }
 
@@ -180,7 +195,7 @@ pub const GW_ID: &str = "0b9b3c8e-1f0a-4d6e-9a43-5c1b2d3e4f50";
 
 pub fn gateways_json() -> String {
     format!(
-        r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false}},
+        r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false,"status":"online","declared":null}},
         {{"id":"11111111-2222-3333-4444-555555555555","source":"winlink","callsign":"N0CALL-11","channelsReadOnly":true}}]}}"#
     )
 }

@@ -36,6 +36,9 @@ pub struct Gateway {
     /// The sysop-declared state (maintenance/offline), null when none.
     #[serde(default)]
     pub declared: Value,
+    /// online, listed, stale or offline (Atlas's view).
+    #[serde(default)]
+    pub status: String,
 }
 
 pub struct Client {
@@ -119,12 +122,11 @@ impl Client {
         )
     }
 
-    /// The declared state, from GET /me/gateways (there is no GET on /state).
-    pub fn get_state(&self, id: &str) -> Result<Value, Fail> {
+    /// The gateway as Atlas lists it, with `declared` (there is no GET on /state).
+    pub fn get_state(&self, id: &str) -> Result<Gateway, Fail> {
         self.my_gateways()?
             .into_iter()
             .find(|g| g.id == id)
-            .map(|g| g.declared)
             .ok_or_else(|| Fail::Status(404, format!("gateway {id} is not among yours"), None))
     }
 
@@ -399,6 +401,7 @@ mod tests {
             source: source.into(),
             channels_read_only: source == "winlink",
             declared: Value::Null,
+            status: String::new(),
         };
         let gws = vec![
             g("a", "N0CALL-10", "openrms"),
