@@ -2,27 +2,49 @@
 //! dial frequency from rigctld read-only. Design: docs/PLAN.md.
 
 macro_rules! log {
-    ($($t:tt)*) => { eprintln!("{} {}", crate::utc_now(), format_args!($($t)*)) };
+    ($($t:tt)*) => { crate::log_line(format!("{} {}", crate::utc_now(), format_args!($($t)*))) };
 }
 
 mod atlas;
 mod config;
+mod daemon;
 mod detect;
+mod ipc;
 mod keys;
 mod rig;
 
 use anyhow::{Result, bail};
-use atlas::{Client, Fail, Limiter, Outcome};
+use atlas::{Client, Fail};
 use clap::{Parser, Subcommand};
-use config::{Config, Node};
-use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use config::Config;
+use daemon::Beacon;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// A good rigctld read stays "known" this long while later polls fail; then beats go without it.
-const FREQ_KEEP: Duration = Duration::from_secs(300);
-/// A listed channel within this of the dial names the current modem (Atlas's own tolerance).
-const CHANNEL_TOLERANCE_HZ: u64 = 3000;
+/// The last log lines, for `logs` (logs.tail).
+static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const LOG_KEEP: usize = 1000;
+
+/// Log to stderr and keep the line for `logs`. Callers never pass a key or token.
+fn log_line(line: String) {
+    eprintln!("{line}");
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if l.len() >= LOG_KEEP {
+        l.pop_front();
+    }
+    l.push_back(line);
+}
+
+fn log_tail(n: usize) -> Vec<String> {
+    let l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    l.iter().skip(l.len().saturating_sub(n)).cloned().collect()
+}
+
+/// Exit code when no beacon daemon answers on the control socket.
+const EXIT_NO_DAEMON: i32 = 3;
 
 #[derive(Parser)]
 #[command(
@@ -44,7 +66,54 @@ enum Cmd {
     /// Check config, key, rigctld and Atlas without sending a heartbeat
     Check,
     /// Sign in with openRMS Accounts (device code) and save a new Atlas key to key_file
-    Login,
+    Login {
+        /// Only print the address and code (the default; no browser is ever opened)
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// The running beacon's state; or declare the gateway down/offline, or back ok
+    Status {
+        /// down (maintenance), offline, or ok (clear); none: show the state
+        #[arg(value_parser = ["down", "offline", "ok"])]
+        declare: Option<String>,
+        /// One line shown on Atlas (with down/offline)
+        #[arg(long)]
+        note: Option<String>,
+        /// When the declared state ends: RFC 3339 time, or e.g. 6h, 3d (Atlas default: 72 h)
+        #[arg(long)]
+        until: Option<String>,
+        /// The node's callsign (default: the first [[node]])
+        #[arg(long)]
+        node: Option<String>,
+        /// Print the raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// The running beacon's recent log lines
+    Logs {
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: u64,
+    },
+    /// Make the running beacon re-read its config and key
+    Reload,
+    /// Show or change the running beacon's config (validated, saved atomically, reloaded)
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the config file
+    Get,
+    /// Set one value, e.g. `config set beacon.report_frequency true`
+    Set {
+        /// Dotted key: beacon.report_frequency, detect.enabled, node.0.channel.0.host
+        key: String,
+        /// A JSON value (true, 60, "text"); anything else is taken as a string
+        value: String,
+    },
 }
 
 fn main() {
@@ -52,7 +121,33 @@ fn main() {
     let r = match cli.cmd {
         Cmd::Run => run(cli.config),
         Cmd::Check => check(cli.config),
-        Cmd::Login => login(cli.config),
+        Cmd::Login { no_browser: _ } => login(cli.config),
+        Cmd::Status {
+            declare,
+            note,
+            until,
+            node,
+            json,
+        } => status(cli.config, declare, note, until, node, json),
+        Cmd::Logs { lines } => {
+            ctl("logs.tail", json!({"n": lines})).map(|v| print_lines(&v["lines"]))
+        }
+        Cmd::Reload => ctl("reload", Value::Null).map(|v| println!("ok    {}", v["reloaded"])),
+        Cmd::Config {
+            cmd: ConfigCmd::Get,
+        } => ctl("config.get", Value::Null).map(|v| print!("{}", v["toml"].as_str().unwrap_or(""))),
+        Cmd::Config {
+            cmd: ConfigCmd::Set { key, value },
+        } => {
+            let v = serde_json::from_str(&value).unwrap_or(Value::String(value));
+            ctl("config.set", json!({"set": {key: v}})).map(|r| {
+                println!("ok    saved {} (old copy: {})", r["written"], r["backup"]);
+                match r["reload"]["error"].as_str() {
+                    Some(e) => println!("FAIL  reload: {e}"),
+                    None => println!("ok    reloaded"),
+                }
+            })
+        }
     };
     if let Err(e) = r {
         log!("error: {e:#}");
@@ -60,210 +155,14 @@ fn main() {
     }
 }
 
-struct Beacon {
-    cfg: Config,
-    client: Client,
-    id: String,
-    limiter: Limiter,
-    last_poll: Option<Instant>,
-    /// Last good read and when.
-    freq: Option<(u64, Instant)>,
-    rig_error: Option<String>,
-    /// Frequency carried by the last accepted heartbeat (change detection).
-    sent_freq: Option<u64>,
-    last_detect: Option<Instant>,
-    /// The last detection's log lines (logged again only when they change).
-    detect_lines: Vec<String>,
-    /// `detected` for heartbeats; None when not reported.
-    detected: Option<Vec<Value>>,
-    renewer: Option<keys::Renewer>,
-}
-
-impl Beacon {
-    fn new(cfg: Config, client: Client, id: String) -> Beacon {
-        let limiter = Limiter::new(Duration::from_secs(cfg.beacon.heartbeat_s));
-        Beacon {
-            cfg,
-            client,
-            id,
-            limiter,
-            last_poll: None,
-            freq: None,
-            rig_error: None,
-            sent_freq: None,
-            last_detect: None,
-            detect_lines: Vec::new(),
-            detected: None,
-            renewer: None,
-        }
-    }
-
-    /// Ask the OS which local ports listen (no connection to any), log changes, and keep
-    /// `detected` for the next heartbeats. Never triggers a heartbeat itself.
-    fn detect(&mut self, now: Instant) {
-        let d = &self.cfg.detect;
-        if !d.enabled
-            || self
-                .last_detect
-                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(d.interval_s))
-        {
-            return;
-        }
-        self.last_detect = Some(now);
-        let mut lines = match detect::listening_ports() {
-            Ok(ports) => {
-                let r = detect::assess(&self.cfg.node[0].channel, &ports);
-                self.detected = self
-                    .cfg
-                    .beacon
-                    .report_detected
-                    .then(|| detect::detected(&r));
-                detect::describe(&r)
-            }
-            Err(e) => {
-                self.detected = None;
-                vec![format!("detect: can't list listening ports: {e}")]
-            }
-        };
-        #[cfg(feature = "procs")]
-        if d.processes {
-            let mut seen: Vec<&str> = detect::running_modems().into_iter().collect();
-            seen.sort_unstable();
-            lines.push(format!(
-                "detect: modem processes seen: {}",
-                if seen.is_empty() {
-                    "none".into()
-                } else {
-                    seen.join(", ")
-                }
-            ));
-        }
-        if lines != self.detect_lines {
-            for l in &lines {
-                log!("{l}");
-            }
-            self.detect_lines = std::mem::take(&mut lines);
-        }
-    }
-
-    fn tick(&mut self, now: Instant) {
-        let renewed =
-            (self.renewer.as_mut()).and_then(|r| r.tick(now, unix_now() as i64, self.client.key()));
-        if let Some(k) = renewed {
-            self.client.set_key(k);
-        }
-        self.detect(now);
-        let report = self.cfg.beacon.report_frequency;
-        let poll_every = Duration::from_secs(self.cfg.rig.poll_s);
-        // With report_frequency off nothing needs the frequency, so rigctld is never asked.
-        if report
-            && self
-                .last_poll
-                .is_none_or(|t| now.duration_since(t) >= poll_every)
-        {
-            self.last_poll = Some(now);
-            match rig::read_freq(&self.cfg.rig.rigctld) {
-                Ok(f) => {
-                    if self.rig_error.take().is_some() {
-                        log!("rigctld ok again");
-                    }
-                    self.freq = Some((f, now));
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if self.rig_error.as_deref() != Some(&msg) {
-                        log!("rigctld: {msg}");
-                    }
-                    self.rig_error = Some(msg);
-                }
-            }
-        }
-        let freq = self
-            .freq
-            .filter(|(_, at)| now.duration_since(*at) < FREQ_KEEP)
-            .map(|(f, _)| f);
-        if report && freq.is_none() && self.freq.take().is_some() {
-            log!(
-                "no good rigctld read for {}s; heartbeats go without frequency",
-                FREQ_KEEP.as_secs()
-            );
-        }
-        let changed = freq.is_some() && freq != self.sent_freq;
-        if !self.limiter.due(now, changed) {
-            return;
-        }
-        let body = heartbeat_body(&self.cfg.node[0], report, freq, self.detected.as_deref());
-        let outcome = match self.client.heartbeat(&self.id, &body) {
-            Ok(warnings) => {
-                self.sent_freq = freq;
-                log!("heartbeat ok {body}");
-                if !warnings.is_empty() {
-                    log!("atlas warnings: {}", warnings.join(", "));
-                }
-                Outcome::Ok
-            }
-            Err(Fail::Status(429, msg, retry)) => {
-                let s = retry.unwrap_or(300);
-                log!("heartbeat rate-limited (429 {msg}); next attempt in {s}s or later");
-                Outcome::RetryAfter(s)
-            }
-            Err(e) => {
-                log!("heartbeat failed: {e}");
-                Outcome::Failed
-            }
-        };
-        self.limiter.record(now, outcome);
-    }
-}
-
-/// The one place a heartbeat body is built. Fields that are off are left out, never sent empty.
-fn heartbeat_body(
-    node: &Node,
-    report_frequency: bool,
-    freq: Option<u64>,
-    detected: Option<&[Value]>,
-) -> Value {
-    let freq = freq.filter(|_| report_frequency);
-    let mut m = Map::new();
-    if let Some(f) = freq {
-        m.insert("currentFrequencyHz".into(), json!(f));
-    }
-    if let Some(modem) = current_modem(node, freq) {
-        m.insert("currentModem".into(), json!(modem));
-    }
-    // busy: there is no way to observe it yet, so it is never sent.
-    if let Some(d) = detected {
-        m.insert("detected".into(), json!(d));
-    }
-    m.insert("software".into(), json!(atlas::SOFTWARE));
-    Value::Object(m)
-}
-
-/// The modem of the channel nearest the dial (within tolerance); without a match, the modem
-/// only if every channel shares it, so the modem can't give away which channel is in use.
-fn current_modem(node: &Node, freq: Option<u64>) -> Option<&str> {
-    let near = freq.and_then(|f| {
-        node.channel
-            .iter()
-            .filter_map(|c| Some((c.frequency_hz?.abs_diff(f), c)))
-            .filter(|(d, _)| *d <= CHANNEL_TOLERANCE_HZ)
-            .min_by_key(|(d, _)| *d)
-    });
-    if let Some((_, c)) = near {
-        return Some(&c.modem);
-    }
-    let first = node.channel.first()?;
-    node.channel
-        .iter()
-        .all(|c| c.modem == first.modem)
-        .then_some(first.modem.as_str())
-}
-
 /// Config, Atlas client, a description for logs, and the key file (None: ORMK_KEY).
 fn load(cli: Option<PathBuf>) -> Result<(Config, Client, String, Option<PathBuf>)> {
-    let path = config::find(cli)?;
-    let cfg = Config::load(&path)?;
-    let (key, key_file) = config::read_key(&path, &cfg.atlas.key_file)?;
+    load_from(&config::find(cli)?)
+}
+
+fn load_from(path: &Path) -> Result<(Config, Client, String, Option<PathBuf>)> {
+    let cfg = Config::load(path)?;
+    let (key, key_file) = config::read_key(path, &cfg.atlas.key_file)?;
     let from = key_file
         .as_ref()
         .map_or("ORMK_KEY".into(), |p| p.display().to_string());
@@ -277,7 +176,8 @@ fn load(cli: Option<PathBuf>) -> Result<(Config, Client, String, Option<PathBuf>
 }
 
 fn run(cli: Option<PathBuf>) -> Result<()> {
-    let (cfg, client, what, key_file) = load(cli)?;
+    let path = config::find(cli)?;
+    let (cfg, client, what, key_file) = load_from(&path)?;
     log!(
         "{} starting: {what}, atlas {}",
         atlas::SOFTWARE,
@@ -305,19 +205,41 @@ fn run(cli: Option<PathBuf>) -> Result<()> {
             "off"
         }
     );
-    let id = resolve_id(&cfg, &client)?;
-    let renewer = keys::Renewer::new(cfg.issuer(), key_file);
-    let mut b = Beacon::new(cfg, client, id);
+    let ids = cfg
+        .node
+        .iter()
+        .map(|n| resolve_id(n, &client))
+        .collect::<Result<Vec<_>>>()?;
+    let renewer = keys::Renewer::new(cfg.issuer(), key_file.clone());
+    let mut b = Beacon::new(cfg, client, ids);
     b.renewer = Some(renewer);
+    b.cfg_path = Some(path.clone());
+    b.key_file = key_file;
+    let (tx, rx) = std::sync::mpsc::channel::<ipc::Call>();
+    let sock = ipc::socket_paths().remove(0);
+    let ctl = ipc::Ctl {
+        snapshot: b.snapshot.clone(),
+        tx,
+        cfg_path: path,
+    };
+    match ipc::serve(&sock, ctl) {
+        Ok(()) => log!("control socket {}", sock.display()),
+        Err(e) => log!(
+            "no control socket ({}: {e}); status/config/reload unavailable",
+            sock.display()
+        ),
+    }
     loop {
         b.tick(Instant::now());
-        std::thread::sleep(Duration::from_secs(1));
+        // Wait for the next tick, answering control requests meanwhile.
+        if let Ok(c) = rx.recv_timeout(Duration::from_secs(1)) {
+            let _ = c.reply.send(b.call(&c.method, &c.params));
+        }
     }
 }
 
 /// A configured id is used as is; otherwise look it up by callsign, waiting out network trouble.
-fn resolve_id(cfg: &Config, client: &Client) -> Result<String> {
-    let node = &cfg.node[0];
+fn resolve_id(node: &config::Node, client: &Client) -> Result<String> {
     if !node.id.is_empty() {
         return Ok(node.id.clone());
     }
@@ -352,65 +274,244 @@ fn resolve_id(cfg: &Config, client: &Client) -> Result<String> {
 }
 
 fn check(cli: Option<PathBuf>) -> Result<()> {
-    let (cfg, client, what, _) = load(cli)?;
-    println!("ok    {what}");
+    let (ok, lines) = check_lines(&config::find(cli)?);
+    for l in lines {
+        println!("{l}");
+    }
+    if !ok {
+        bail!("check failed");
+    }
+    Ok(())
+}
+
+/// Config, key, rigctld, Atlas and the gateway ids, without sending a heartbeat. Lines start with
+/// ok / FAIL / skip / note. Shared by `check` and the control socket.
+fn check_lines(path: &Path) -> (bool, Vec<String>) {
+    let (cfg, client, what, _) = match load_from(path) {
+        Ok(x) => x,
+        Err(e) => return (false, vec![format!("FAIL  {e:#}")]),
+    };
+    let mut out = vec![format!("ok    {what}")];
     let mut failed = false;
     let report = cfg.beacon.report_frequency;
     match rig::read_freq(&cfg.rig.rigctld) {
-        Ok(f) => println!("ok    rigctld {}: {f} Hz", cfg.rig.rigctld),
+        Ok(f) => out.push(format!("ok    rigctld {}: {f} Hz", cfg.rig.rigctld)),
         Err(e) if report => {
-            println!("FAIL  rigctld: {e:#}");
+            out.push(format!("FAIL  rigctld: {e:#}"));
             failed = true;
         }
-        Err(e) => println!("skip  rigctld: {e:#} (not needed: report_frequency is off)"),
+        Err(e) => out.push(format!(
+            "skip  rigctld: {e:#} (not needed: report_frequency is off)"
+        )),
     }
     match client.my_gateways() {
         Ok(gws) => {
-            println!(
+            out.push(format!(
                 "ok    atlas {}: key accepted, {} gateway(s) managed",
                 cfg.atlas_url(),
                 gws.len()
-            );
-            let node = &cfg.node[0];
-            let found = if node.id.is_empty() {
-                atlas::find_node(&gws, &node.callsign)
-            } else {
-                gws.iter()
-                    .find(|g| g.id == node.id)
-                    .cloned()
-                    .ok_or(format!("id {} is not among them", node.id))
-            };
-            match found {
-                Ok(g) => {
-                    let ro = if g.channels_read_only {
-                        ", channels read-only (claimed Winlink listing)"
-                    } else {
-                        ""
-                    };
-                    println!(
-                        "ok    node {} = gateway {} (source {}{ro})",
-                        node.callsign, g.id, g.source
-                    );
-                }
-                Err(e) => {
-                    println!("FAIL  node: {e}");
-                    failed = true;
+            ));
+            for node in &cfg.node {
+                let found = if node.id.is_empty() {
+                    atlas::find_node(&gws, &node.callsign)
+                } else {
+                    gws.iter()
+                        .find(|g| g.id == node.id)
+                        .cloned()
+                        .ok_or(format!("id {} is not among them", node.id))
+                };
+                match found {
+                    Ok(g) => {
+                        let ro = if g.channels_read_only {
+                            ", channels read-only (claimed Winlink listing)"
+                        } else {
+                            ""
+                        };
+                        out.push(format!(
+                            "ok    node {} = gateway {} (source {}{ro})",
+                            node.callsign, g.id, g.source
+                        ));
+                    }
+                    Err(e) => {
+                        out.push(format!("FAIL  node: {e}"));
+                        failed = true;
+                    }
                 }
             }
         }
         Err(e) => {
-            println!("FAIL  atlas {}: {e}", cfg.atlas_url());
+            out.push(format!("FAIL  atlas {}: {e}", cfg.atlas_url()));
             failed = true;
         }
     }
     if cfg.beacon.report_busy {
-        println!("note  report_busy is set, but this version cannot observe busy; it is not sent");
+        out.push(
+            "note  report_busy is set, but this version cannot observe busy; it is not sent".into(),
+        );
     }
-    if failed {
-        bail!("check failed");
+    if !failed {
+        out.push("ok    no heartbeat sent".into());
     }
-    println!("ok    no heartbeat sent");
+    (!failed, out)
+}
+
+/// Talk to the running beacon; without one, say how to start it (exit code 3).
+fn ctl(method: &str, params: Value) -> Result<Value> {
+    match ipc::request(method, params) {
+        Ok(v) => Ok(v),
+        Err(ipc::CallError::Failed(e)) => bail!("{e}"),
+        Err(ipc::CallError::NoDaemon(paths)) => {
+            let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "no running beacon answered (looked for {}).\n\
+                 Start it with `openrms-beacon run`, or `sudo systemctl start openrms-beacon` for the \
+                 service; to use the service's socket your user must be in the openrms-beacon group.",
+                if list.is_empty() {
+                    "a control socket: not available on this OS yet".into()
+                } else {
+                    list.join(", ")
+                }
+            );
+            std::process::exit(EXIT_NO_DAEMON);
+        }
+    }
+}
+
+fn print_lines(v: &Value) {
+    for l in v.as_array().into_iter().flatten() {
+        println!("{}", l.as_str().unwrap_or_default());
+    }
+}
+
+/// `status`: show the daemon's state; `status down|offline|ok`: declare it at Atlas, through the
+/// daemon, or directly with the key when no daemon runs here.
+fn status(
+    cli: Option<PathBuf>,
+    declare: Option<String>,
+    note: Option<String>,
+    until: Option<String>,
+    node: Option<String>,
+    raw: bool,
+) -> Result<()> {
+    let Some(d) = declare else {
+        let v = ctl("status", Value::Null)?;
+        if raw {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return Ok(());
+        }
+        println!(
+            "{}  since {}",
+            v["software"].as_str().unwrap_or("?"),
+            v["started"].as_str().unwrap_or("?")
+        );
+        println!(
+            "atlas {}  key from {} (expires {})",
+            v["atlas"], v["key"]["from"], v["key"]["expires"]
+        );
+        println!(
+            "reporting: frequency {}, detected {}",
+            v["reporting"]["frequency"], v["reporting"]["detected"]
+        );
+        if let Some(e) = v["rig"]["error"].as_str() {
+            println!("rigctld: {e}");
+        }
+        for n in v["nodes"].as_array().into_iter().flatten() {
+            let last = &n["lastHeartbeat"];
+            let what = match last["ok"].as_bool() {
+                Some(true) => format!("ok at {}", last["at"].as_str().unwrap_or("?")),
+                Some(false) => format!(
+                    "FAILED at {}: {}",
+                    last["at"].as_str().unwrap_or("?"),
+                    last["error"].as_str().unwrap_or("?")
+                ),
+                None => "none yet".into(),
+            };
+            println!(
+                "node {} ({}): last heartbeat {what}",
+                n["callsign"].as_str().unwrap_or("?"),
+                n["id"].as_str().unwrap_or("?")
+            );
+        }
+        print_lines(&v["detect"]["lines"]);
+        return Ok(());
+    };
+    let until = until.map(|u| until_time(&u, unix_now())).transpose()?;
+    let (method, mut params) = match d.as_str() {
+        "ok" => ("state.clear", json!({})),
+        s => (
+            "state.set",
+            json!({"state": if s == "down" { "maintenance" } else { "offline" }}),
+        ),
+    };
+    if let Some(n) = node {
+        params["node"] = n.into();
+    }
+    if let Some(n) = note {
+        params["note"] = n.into();
+    }
+    if let Some(u) = until {
+        params["until"] = u.into();
+    }
+    let r = match ipc::request(method, params.clone()) {
+        Ok(v) => v,
+        Err(ipc::CallError::Failed(e)) => bail!("{e}"),
+        // No daemon here: do it directly with the key (if this user can read it).
+        Err(ipc::CallError::NoDaemon(_)) => state_direct(cli, method, &params)?,
+    };
+    match &r["declared"] {
+        Value::Null => println!(
+            "ok    {}: no declared state (on the air)",
+            r["node"].as_str().unwrap_or("")
+        ),
+        d => println!(
+            "ok    {}: {} until {}{}",
+            r["node"].as_str().unwrap_or(""),
+            d["state"].as_str().unwrap_or("?"),
+            d["until"].as_str().unwrap_or("?"),
+            d["note"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default()
+        ),
+    }
     Ok(())
+}
+
+fn state_direct(cli: Option<PathBuf>, method: &str, params: &Value) -> Result<Value> {
+    let (cfg, client, _, _) = load(cli)?;
+    let mut ids = Vec::new();
+    for n in &cfg.node {
+        ids.push(if n.id.is_empty() {
+            let gws = client
+                .my_gateways()
+                .map_err(|e| anyhow::anyhow!("gateway lookup: {e}"))?;
+            atlas::find_node(&gws, &n.callsign)
+                .map_err(anyhow::Error::msg)?
+                .id
+        } else {
+            n.id.clone()
+        });
+    }
+    let mut b = Beacon::new(cfg, client, ids);
+    b.call(method, params).map_err(anyhow::Error::msg)
+}
+
+/// `--until`: an RFC 3339 time as is, or `<n>h` / `<n>d` from now.
+fn until_time(s: &str, now: u64) -> Result<String> {
+    let s = s.trim();
+    let rel = |unit: char, secs: u64| {
+        s.strip_suffix(unit)
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|n| utc(now + n * secs))
+    };
+    if let Some(t) = rel('h', 3600).or_else(|| rel('d', 86400)) {
+        return Ok(t);
+    }
+    if s.len() >= 20 && s.as_bytes().get(10) == Some(&b'T') {
+        return Ok(s.to_string());
+    }
+    bail!("--until must be an RFC 3339 time (2026-12-12T18:00:00Z) or like 6h, 3d")
 }
 
 /// Device flow with openRMS Accounts, then mint a renewable Atlas key and save it (0600,

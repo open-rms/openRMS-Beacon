@@ -1,6 +1,7 @@
 //! The beacon loop against a fake rigctld and a mock Atlas on localhost, with a synthetic clock.
 
 use super::*;
+use crate::daemon::*;
 use mock::{FakeRig, GW_ID, MockAtlas, Reply};
 use serde_json::json;
 
@@ -14,7 +15,7 @@ fn beacon(rig: &FakeRig, atlas: &MockAtlas, report_frequency: bool, channels: &s
     );
     let cfg = Config::parse(&toml).unwrap();
     let client = Client::new(cfg.atlas_url(), KEY.into());
-    Beacon::new(cfg, client, GW_ID.into())
+    Beacon::new(cfg, client, vec![GW_ID.into()])
 }
 
 const ONE_CHANNEL: &str = "[[node.channel]]\nmodem = \"vara-hf\"\nfrequency_hz = 7101500\n";
@@ -194,7 +195,7 @@ fn detected_rides_heartbeats_only_when_opted_in() {
             atlas.url
         );
         let cfg = Config::parse(&toml).unwrap();
-        let mut b = Beacon::new(cfg, Client::new(&atlas.url, KEY.into()), GW_ID.into());
+        let mut b = Beacon::new(cfg, Client::new(&atlas.url, KEY.into()), vec![GW_ID.into()]);
         let t0 = Instant::now();
         b.tick(t0);
         b.tick(t0 + s(10)); // a new detection, same result: no beat
@@ -356,7 +357,7 @@ fn renewal_swaps_and_saves_the_key_then_beats_with_it() {
     let mut b = Beacon::new(
         Config::parse(&toml).unwrap(),
         Client::new(&atlas.url, old.clone()),
-        GW_ID.into(),
+        vec![GW_ID.into()],
     );
     b.renewer = Some(keys::Renewer::new(&acc.url, Some(path.clone())));
     let t0 = Instant::now();
@@ -439,4 +440,228 @@ fn env_or_foreign_keys_are_never_sent_for_renewal() {
     assert_eq!(foreign.tick(Instant::now(), now_s, &key), None);
     assert!(acc.requests.lock().unwrap().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ------------------------------------------------------------------ control socket
+
+#[test]
+fn proto_round_trips() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let ctl = ipc::Ctl {
+        snapshot: std::sync::Arc::new(std::sync::Mutex::new(json!({"software": "x"}))),
+        tx,
+        cfg_path: "/nonexistent/beacon.toml".into(),
+    };
+    let r = |l: &str| serde_json::from_str::<Value>(&ctl.handle_line(l)).unwrap();
+    assert_eq!(
+        r(r#"{"id": 7, "method": "status"}"#),
+        json!({"id": 7, "ok": true, "result": {"software": "x"}})
+    );
+    assert_eq!(r(r#"{"id": "a", "method": "nope"}"#)["ok"], false);
+    assert!(
+        r(r#"{"method": "nope"}"#)["error"]
+            .as_str()
+            .unwrap()
+            .contains("config.set")
+    );
+    let bad = r("not json");
+    assert_eq!(
+        (bad["id"].clone(), bad["ok"].clone()),
+        (Value::Null, json!(false))
+    );
+    assert_eq!(
+        r(r#"{"method": "config.get"}"#)["ok"],
+        false,
+        "missing file is an error, not a panic"
+    );
+    // The main loop is gone: daemon methods fail cleanly.
+    drop(_rx);
+    assert_eq!(r(r#"{"method": "reload"}"#)["ok"], false);
+}
+
+#[cfg(unix)]
+struct Daemon {
+    dir: PathBuf,
+    sock: PathBuf,
+}
+
+#[cfg(unix)]
+impl Daemon {
+    /// A beacon with its config and key files, its control socket, and a main loop thread, as
+    /// `run` wires them.
+    fn start(name: &str, atlas: &MockAtlas, rig: &FakeRig) -> Daemon {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir(name);
+        let cfg_path = dir.join("beacon.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[atlas]\nurl = \"{}\"\n[rig]\nrigctld = \"{}\"\n[[node]]\ncallsign = \"N0CALL-10\"\nid = \"{GW_ID}\"\n{ONE_CHANNEL}",
+                atlas.url, rig.addr
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("key"), format!("{KEY}\n")).unwrap();
+        std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (cfg, client, _, key_file) = load_from(&cfg_path).unwrap();
+        let mut b = Beacon::new(cfg, client, vec![GW_ID.into()]);
+        b.cfg_path = Some(cfg_path.clone());
+        b.key_file = key_file;
+        let (tx, rx) = std::sync::mpsc::channel::<ipc::Call>();
+        let sock = dir.join("ctl.sock");
+        let ctl = ipc::Ctl {
+            snapshot: b.snapshot.clone(),
+            tx,
+            cfg_path,
+        };
+        ipc::serve(&sock, ctl).unwrap();
+        std::thread::spawn(move || {
+            loop {
+                b.tick(Instant::now());
+                if let Ok(c) = rx.recv_timeout(Duration::from_millis(50)) {
+                    let _ = c.reply.send(b.call(&c.method, &c.params));
+                }
+            }
+        });
+        Daemon { dir, sock }
+    }
+
+    /// The raw response line, so tests can scan exactly what goes over the socket.
+    fn raw(&self, method: &str, params: Value) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(&self.sock).unwrap();
+        writeln!(
+            s,
+            "{}",
+            json!({"id": 1, "method": method, "params": params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        line
+    }
+
+    fn ok(&self, method: &str, params: Value) -> Value {
+        let s = std::os::unix::net::UnixStream::connect(&self.sock).unwrap();
+        match ipc::request_on(s, method, params) {
+            Ok(v) => v,
+            Err(ipc::CallError::Failed(e)) => panic!("{method}: {e}"),
+            Err(ipc::CallError::NoDaemon(_)) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn control_socket_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    let d = Daemon::start("ipc", &atlas, &rig);
+    let mode = std::fs::metadata(&d.sock).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660, "owner and group only");
+    let t0 = Instant::now();
+    let status = loop {
+        let st = d.ok("status", Value::Null);
+        if st["nodes"][0]["lastHeartbeat"]["ok"] == true || t0.elapsed() > s(5) {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status["nodes"][0]["id"], GW_ID);
+    assert_eq!(status["nodes"][0]["callsign"], "N0CALL-10");
+    assert_eq!(status["software"], atlas::SOFTWARE);
+    let beats = atlas.beats().len();
+    assert_eq!(beats, 1);
+
+    assert!(
+        d.ok("config.get", Value::Null)["toml"]
+            .as_str()
+            .unwrap()
+            .contains("N0CALL-10")
+    );
+    let r = d.ok("config.set", json!({"set": {"beacon.report_busy": true}}));
+    assert!(r["reload"]["reloaded"].is_string(), "{r}");
+    let cfg_text = std::fs::read_to_string(d.dir.join("beacon.toml")).unwrap();
+    assert!(Config::parse(&cfg_text).unwrap().beacon.report_busy);
+    assert!(d.dir.join("beacon.toml.bak").exists());
+    d.ok("reload", Value::Null);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        atlas.beats().len(),
+        beats,
+        "reloads never cause a heartbeat burst"
+    );
+
+    let err = |m: &str, p: Value| -> String {
+        let v: Value = serde_json::from_str(&d.raw(m, p)).unwrap();
+        assert_eq!(v["ok"], false, "{m} should fail: {v}");
+        v["error"].as_str().unwrap().to_string()
+    };
+    assert!(
+        err(
+            "config.set",
+            json!({"set": {"atlas.url": "https://evil.example"}})
+        )
+        .contains("control socket")
+    );
+    assert!(err("config.set", json!({"set": {"beacon.heartbeat_s": 5}})).contains("heartbeat_s"));
+    assert!(err("config.set", json!({})).contains("params"));
+    assert_eq!(
+        std::fs::read_to_string(d.dir.join("beacon.toml")).unwrap(),
+        cfg_text,
+        "a refused set writes nothing"
+    );
+
+    let logs = d.ok("logs.tail", json!({"n": 1000}));
+    assert!(
+        logs["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("config reloaded"))
+    );
+    let check = d.ok("check", Value::Null);
+    assert_eq!(check["ok"], true, "{check}");
+
+    let set = d.ok(
+        "state.set",
+        json!({"state": "maintenance", "note": "PA replacement", "until": "2026-12-12T18:00:00Z"}),
+    );
+    assert_eq!(set["declared"]["state"], "maintenance");
+    let put = atlas
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.method == "PUT")
+        .cloned()
+        .unwrap();
+    assert_eq!(put.path, format!("/api/v1/me/gateways/{GW_ID}/state"));
+    assert_eq!(
+        body(&put),
+        json!({"state": "maintenance", "note": "PA replacement", "until": "2026-12-12T18:00:00Z"})
+    );
+    assert_eq!(
+        d.ok("state.clear", json!({"node": "n0call-10"}))["declared"],
+        Value::Null
+    );
+    assert_eq!(
+        d.ok("state.get", json!({"node": 0}))["declared"],
+        Value::Null
+    );
+    assert!(err("state.set", json!({"state": "gone"})).contains("maintenance"));
+    assert!(err("state.get", json!({"node": "N0CALL-99"})).contains("no node"));
+    assert!(err("bogus", Value::Null).contains("unknown method"));
+
+    // The key never appears in any answer, whatever is asked.
+    let secret = KEY.trim_start_matches("ormk_");
+    for m in ipc::METHODS {
+        let line = d.raw(m, json!({"n": 1000, "node": 0, "state": "offline"}));
+        assert!(!line.contains(secret), "{m} leaked the key: {line}");
+    }
+    std::fs::remove_dir_all(&d.dir).unwrap();
 }

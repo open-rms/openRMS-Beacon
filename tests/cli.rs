@@ -37,7 +37,9 @@ fn beacon(cfg: &PathBuf, cmd: &str) -> Command {
         .arg(cfg)
         .arg(cmd)
         .env_remove("ORMK_KEY")
-        .env_remove("OPENRMS_BEACON_CONFIG");
+        .env_remove("OPENRMS_BEACON_CONFIG")
+        // Never the real runtime dir: each test's own socket next to its config.
+        .env("OPENRMS_BEACON_SOCKET", cfg.with_file_name("ctl.sock"));
     c
 }
 
@@ -94,7 +96,7 @@ fn refuses_a_world_readable_key() {
     .unwrap();
     let out = beacon(&cfg, "check").output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("chmod 600"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("chmod 600"));
     assert!(atlas.requests.lock().unwrap().is_empty());
 }
 
@@ -210,4 +212,66 @@ fn login_saves_a_private_key_and_prints_no_secrets() {
         format!("Bearer {}", acc.minted)
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn control_commands_against_a_running_beacon() {
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    let cfg = setup("ctl", &atlas, &rig, "");
+    // No daemon yet: a clear hint, exit code 3, and `status down` goes straight to Atlas.
+    let out = beacon(&cfg, "status").output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("openrms-beacon run"));
+    let out = beacon(&cfg, "status")
+        .args(["down", "--note", "PA", "--until", "6h"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("maintenance"));
+
+    let mut child = beacon(&cfg, "run").stderr(Stdio::null()).spawn().unwrap();
+    let t0 = Instant::now();
+    while atlas.beats().is_empty() && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let run = |args: &[&str]| {
+        let out = beacon(&cfg, args[0]).args(&args[1..]).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{args:?}: {text}");
+        assert!(!text.contains("secret"), "key leaked: {text}");
+        text
+    };
+    let status = run(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(v["nodes"][0]["id"], mock::GW_ID);
+    assert!(run(&["status"]).contains("last heartbeat ok"));
+    assert!(run(&["logs", "-n", "100"]).contains("heartbeat ok"));
+    assert!(run(&["config", "get"]).contains("N0CALL-10"));
+    assert!(run(&["config", "set", "beacon.report_busy", "true"]).contains("reloaded"));
+    assert!(run(&["reload"]).contains("ok"));
+    assert!(run(&["status", "offline"]).contains("offline"));
+    assert!(run(&["status", "ok"]).contains("on the air"));
+    let bad = beacon(&cfg, "config")
+        .args(["set", "atlas.url", "https://evil.example"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!(
+        atlas.beats().len(),
+        1,
+        "no extra heartbeats from control commands"
+    );
 }
