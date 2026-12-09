@@ -137,9 +137,10 @@ fn run_looks_up_the_id_and_beats_without_leaking_the_key() {
 
 #[test]
 fn login_saves_a_private_key_and_prints_no_secrets() {
-    let (acc, atlas) = (
+    let (acc, atlas, rig) = (
         mock::MockAccounts::start(1),
         MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
     );
     acc.token_replies
         .lock()
@@ -152,8 +153,8 @@ fn login_saves_a_private_key_and_prints_no_secrets() {
     std::fs::write(
         &cfg,
         format!(
-            "[atlas]\nurl = \"{}\"\nissuer = \"{}\"\n[[node]]\ncallsign = \"N0CALL-10\"\n",
-            atlas.url, acc.url
+            "[atlas]\nurl = \"{}\"\nissuer = \"{}\"\n[rig]\nrigctld = \"{}\"\n[[node]]\ncallsign = \"N0CALL-10\"\n",
+            atlas.url, acc.url, rig.addr
         ),
     )
     .unwrap();

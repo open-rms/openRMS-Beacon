@@ -14,8 +14,9 @@ alternative for stations that run headless from boot.
    **More info → Run anyway** (or right-click the exe, Properties, tick **Unblock**).
 2. Create `%APPDATA%\openrms-beacon\` and copy `beacon.example.toml` there as `beacon.toml`.
    Edit it (callsign, channels, opt-ins).
-3. Save the key (one line, `ormk_…`) as `%APPDATA%\openrms-beacon\key`. `%APPDATA%` is private
-   to your account.
+3. Get a key: `"C:\Program Files\openrms-beacon\openrms-beacon.exe" login` (open the address it
+   prints, enter the code), which saves `%APPDATA%\openrms-beacon\key`; or save a key you minted
+   (one line, `ormk_…`) there yourself. `%APPDATA%` is private to your account.
 4. Check it, from a Command Prompt:
 
    ```
@@ -46,5 +47,6 @@ Then open Task Scheduler, find **openrms-beacon**, Properties:
 ## WinSW service (alternative)
 
 See the comments at the top of `openrms-beacon.xml`. The service runs as LocalSystem and reads
-`%ProgramData%\openrms-beacon\`, which other users can read by default: restrict the key file
-with the `icacls` line given there.
+`%ProgramData%\openrms-beacon\`, which other users can read by default: restrict that folder
+with the `icacls` line given there (the folder, not just the key: login and renewal replace the
+key file, and the new file takes the folder's permissions).

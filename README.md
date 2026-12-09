@@ -77,8 +77,9 @@ While `run` is active it checks the key's expiry every hour. A **renewable** key
 (what `login` makes) renews itself 30 days before it expires (`POST {issuer}/api/v1/keys/renew`;
 Accounts emails you each time). The new key is written to a temp file and renamed over the old
 one, so the old key is never lost before the new one is saved. If Accounts can't be reached the
-beacon retries every 30 s for 10 minutes, then hourly; if Accounts refuses, it stops and asks you
-to run `login`. Keys pasted from the keys page are not renewable, and a key from `ORMK_KEY` is
+beacon retries every 30 s for 10 minutes, then tries again each hour; if Accounts refuses, it
+stops and asks you to run `login`. Renewal needs write access to the key's folder: the systemd
+unit keeps the key in `/var/lib/openrms-beacon/` for that (see its install steps). Keys pasted from the keys page are not renewable, and a key from `ORMK_KEY` is
 never renewed (the variable would still hold the old, revoked key): for those the beacon logs a
 warning 14 days and 3 days before expiry.
 

@@ -4,8 +4,11 @@
   modem also run without anyone logged in.
     1. Put WinSW-x64.exe next to openrms-beacon.exe, renamed openrms-beacon-service.exe, and this
        file next to it renamed openrms-beacon-service.xml.
-    2. Config and key in %ProgramData%\openrms-beacon\ (beacon.toml, key). Restrict the key:
-         icacls "%ProgramData%\openrms-beacon\key" /inheritance:r /grant:r SYSTEM:F Administrators:F
+    2. Config and key in %ProgramData%\openrms-beacon\ (beacon.toml, key). Restrict the folder
+       (login and key renewal replace the key file, which then takes the folder's permissions):
+         icacls "%ProgramData%\openrms-beacon" /inheritance:r /grant:r SYSTEM:(OI)(CI)F Administrators:(OI)(CI)F
+       Then, from an administrator Command Prompt:
+         openrms-beacon --config "%ProgramData%\openrms-beacon\beacon.toml" login
     3. openrms-beacon-service.exe install, then openrms-beacon-service.exe start
   Logs: %ProgramData%\openrms-beacon\openrms-beacon-service.err.log (rolled at 1 MB, 3 kept).
 -->
