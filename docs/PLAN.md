@@ -203,6 +203,17 @@ declare, config set/save), so both say the same things.
   unmaintained (gtk3-rs advisories). No version of tray-icon avoids them. If that becomes a
   problem: `ksni` (pure-Rust StatusNotifierItem over D-Bus, rust-version 1.80) on Linux, keeping
   tray-icon on Windows. CI runs `cargo audit` as an advisory, non-blocking job.
+- **cargo audit on 7bd37b4** (11 advisories; the job is advisory):
+  - *Vulnerabilities* (gui build only): quick-xml 0.38.4, RUSTSEC-2026-0194 (quadratic duplicate
+    attribute check) and -0195 (unbounded namespace allocation), both denial of service, via
+    zbus_xml < accesskit's AT-SPI (screen reader) bridge, parsing D-Bus introspection XML from the
+    local session bus. Fixed in quick-xml 0.41; needs a newer accesskit/zbus than eframe 0.32 pins.
+  - *Unsound*: glib 0.18.5 (RUSTSEC-2024-0429, `VariantStrIter`; gui build only, we never iterate
+    variant strings). lru 0.12.5 (RUSTSEC-2026-0253 `pop` panic safety, -0002 `IterMut`) via
+    ratatui 0.29, so in the **default** build; ratatui only calls `resize` and `get_or_insert`.
+  - *Unmaintained*: paste (via ratatui: default build), proc-macro-error (glib-macros),
+    ttf-parser (egui fonts), zbus_names / zvariant / zvariant_derive (accesskit); gui build except
+    paste.
 
 ## Milestones
 - **v0.1**: config + pasted key, rigctld `f` poll, heartbeat (frequency, modem, busy, software),
