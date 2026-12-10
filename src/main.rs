@@ -26,6 +26,8 @@ mod tray;
 #[cfg(feature = "tui")]
 mod tui;
 mod when;
+#[cfg(windows)]
+mod winsvc;
 
 use anyhow::{Result, bail};
 use atlas::{Client, Fail};
@@ -42,14 +44,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 const LOG_KEEP: usize = 1000;
 
+/// Also append the log here (the Windows service, which has no stderr).
+static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// Log to stderr and keep the line for `logs`. Callers never pass a key or token.
 fn log_line(line: String) {
     eprintln!("{line}");
+    if let Some(p) = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        append_log(p, &line);
+    }
     let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if l.len() >= LOG_KEEP {
         l.pop_front();
     }
     l.push_back(line);
+}
+
+/// One line to the log file, which is kept under 1 MiB (the previous one stays as `.1`).
+fn append_log(p: &Path, line: &str) {
+    use std::io::Write;
+    if std::fs::metadata(p).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::rename(p, p.with_extension("log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 fn log_tail(n: usize) -> Vec<String> {
@@ -76,7 +99,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run in the foreground, logging to stderr
-    Run,
+    Run {
+        /// Started by the Windows service manager (installed by `service install`)
+        #[arg(long, hide = true)]
+        service: bool,
+    },
     /// Check config, key, rigctld and Atlas without sending a heartbeat
     Check,
     /// Sign in with openRMS Accounts (device code) and save a new Atlas key to key_file
@@ -320,7 +347,11 @@ struct ChanArgs {
 fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
-        Cmd::Run => run(cli.config),
+        Cmd::Run { service: false } => run(cli.config, &NEVER, false),
+        #[cfg(windows)]
+        Cmd::Run { service: true } => winsvc::dispatch(cli.config),
+        #[cfg(not(windows))]
+        Cmd::Run { service: true } => Err(anyhow::anyhow!("--service is for the Windows service")),
         Cmd::Check => check(cli.config),
         Cmd::Login { no_browser: _ } => login(cli.config),
         Cmd::Status {
@@ -391,7 +422,13 @@ fn load_from(path: &Path) -> Result<(Config, Client, String, Option<PathBuf>)> {
     ))
 }
 
-fn run(cli: Option<PathBuf>) -> Result<()> {
+/// Never set: a foreground `run` stops by being killed.
+static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The beacon until `stop` is set. `service`: under the Windows service manager (Atlas lookups
+/// are retried rather than fatal: at boot the network may not be up yet).
+fn run(cli: Option<PathBuf>, stop: &std::sync::atomic::AtomicBool, service: bool) -> Result<()> {
+    use std::sync::atomic::Ordering;
     let path = config::find(cli)?;
     let (cfg, client, what, key_file) = load_from(&path)?;
     log!(
@@ -421,37 +458,59 @@ fn run(cli: Option<PathBuf>) -> Result<()> {
             "off"
         }
     );
-    let ids = cfg
-        .node
-        .iter()
-        .map(|n| resolve_id(n, &client))
-        .collect::<Result<Vec<_>>>()?;
+    let ids = loop {
+        match cfg
+            .node
+            .iter()
+            .map(|n| resolve_id(n, &client))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(ids) => break ids,
+            Err(e) if service => {
+                log!("{e:#}; trying again in 60 s");
+                for _ in 0..60 {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let renewer = keys::Renewer::new(cfg.issuer(), key_file.clone());
     let mut b = Beacon::new(cfg, client, ids);
     b.renewer = Some(renewer);
     b.cfg_path = Some(path.clone());
     b.key_file = key_file;
     let (tx, rx) = std::sync::mpsc::channel::<ipc::Call>();
-    let sock = ipc::socket_paths().remove(0);
     let ctl = ipc::Ctl {
         snapshot: b.snapshot.clone(),
         tx,
         cfg_path: path,
     };
-    match ipc::serve(&sock, ctl) {
-        Ok(()) => log!("control socket {}", sock.display()),
-        Err(e) => log!(
-            "no control socket ({}: {e}); status/config/reload unavailable",
-            sock.display()
-        ),
-    }
-    loop {
+    let listening = match ipc::listen(ctl, service) {
+        Ok(p) => {
+            log!("control channel {}", p.display());
+            Some(p)
+        }
+        Err(e) => {
+            log!("no control channel ({e}); status/config/reload unavailable");
+            None
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
         b.tick(Instant::now());
         // Wait for the next tick, answering control requests meanwhile.
         if let Ok(c) = rx.recv_timeout(Duration::from_secs(1)) {
             let _ = c.reply.send(b.call(&c.method, &c.params));
         }
     }
+    log!("stopping");
+    if let Some(p) = listening {
+        ipc::unlisten(&p);
+    }
+    Ok(())
 }
 
 /// A configured id is used as is; otherwise look it up by callsign, waiting out network trouble.
@@ -639,12 +698,17 @@ fn no_daemon_hint(paths: &[PathBuf]) -> String {
     let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     format!(
         "no running beacon answered (looked for {}).\n\
-         Start it with `openrms-beacon run`, or `sudo systemctl start openrms-beacon` for the \
-         service; to use the service's socket your user must be in the openrms-beacon group.",
+         {}",
         if list.is_empty() {
             "a control socket: not available on this OS yet".into()
         } else {
             list.join(", ")
+        },
+        if cfg!(windows) {
+            "Start it with `openrms-beacon run`, or `openrms-beacon service start` for the service."
+        } else {
+            "Start it with `openrms-beacon run`, or `sudo systemctl start openrms-beacon` for the \
+             service; to use the service's socket your user must be in the openrms-beacon group."
         }
     )
 }

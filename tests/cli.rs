@@ -40,6 +40,10 @@ fn beacon(cfg: &PathBuf, cmd: &str) -> Command {
         .env_remove("OPENRMS_BEACON_CONFIG")
         // Never the real runtime dir: each test's own socket next to its config.
         .env("OPENRMS_BEACON_SOCKET", cfg.with_file_name("ctl.sock"));
+    if cfg!(windows) {
+        // Windows' channel is loopback TCP; never the real %ProgramData% or %LOCALAPPDATA% file.
+        c.env("OPENRMS_BEACON_CTL", cfg.with_file_name("ctl"));
+    }
     c
 }
 
@@ -214,14 +218,32 @@ fn login_saves_a_private_key_and_prints_no_secrets() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(unix)] // the control socket is Unix-only for now
+/// Unix socket on Unix; loopback TCP + token on Windows.
 #[test]
 fn control_commands_against_a_running_beacon() {
+    control_commands("ctl", false);
+}
+
+/// The Windows channel (loopback TCP + token), selected on Unix too by OPENRMS_BEACON_CTL.
+#[cfg(unix)]
+#[test]
+fn control_commands_over_the_tcp_channel() {
+    control_commands("ctl-tcp", true);
+}
+
+fn control_commands(name: &str, tcp: bool) {
     let (atlas, rig) = (
         MockAtlas::start(&mock::gateways_json()),
         FakeRig::start(7_101_500),
     );
-    let cfg = setup("ctl", &atlas, &rig, "");
+    let cfg = setup(name, &atlas, &rig, "");
+    let beacon = |cfg: &PathBuf, cmd: &str| {
+        let mut c = beacon(cfg, cmd);
+        if tcp {
+            c.env("OPENRMS_BEACON_CTL", cfg.with_file_name("ctl"));
+        }
+        c
+    };
     // No daemon yet: a clear hint, exit code 3, and `status down` goes straight to Atlas.
     let out = beacon(&cfg, "status").output().unwrap();
     assert_eq!(out.status.code(), Some(3));
@@ -287,6 +309,9 @@ fn control_commands_against_a_running_beacon() {
         text
     };
     let status = run(&["status", "--json"]);
+    if tcp || cfg!(windows) {
+        assert!(cfg.with_file_name("ctl").exists() && !cfg.with_file_name("ctl.sock").exists());
+    }
     let v: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(v["nodes"][0]["id"], mock::GW_ID);
     let human = run(&["status"]);

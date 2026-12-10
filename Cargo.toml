@@ -21,6 +21,7 @@ toml = "1.2.3"
 tray-icon = { version = "=0.24.2", default-features = false, features = ["gtk"], optional = true } # no libxdo
 eframe = { version = "=0.32.3", default-features = false, features = ["glow", "default_fonts", "accesskit", "wayland", "x11"], optional = true }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+ring = "0.17" # already in the tree via rustls; the control channel's random token
 
 [features]
 default = ["tui"]
@@ -38,4 +39,6 @@ libc = "0.2" # already in the tree via ring/getrandom; local time for --until da
 gtk = { version = "=0.18.2", optional = true } # tray-icon's own GTK; the tray runs its main loop
 
 [target.'cfg(windows)'.dependencies]
+# The Windows service (SCM dispatcher, state queries). `=`: 0.8.1 needs rustc 1.71; keep it put.
+windows-service = "=0.8.1"
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"], optional = true } # tray-icon's own; the tray's message pump

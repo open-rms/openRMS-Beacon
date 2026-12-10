@@ -5,7 +5,10 @@
 //!
 //! Unix socket: `$RUNTIME_DIRECTORY/ctl.sock` under systemd (`/run/openrms-beacon/ctl.sock`,
 //! group openrms-beacon, 0660), else `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`;
-//! `OPENRMS_BEACON_SOCKET` overrides both. Windows (loopback TCP plus a token file) is a stub.
+//! `OPENRMS_BEACON_SOCKET` overrides both. Windows: loopback TCP on an ephemeral port; the first
+//! line of each connection is a 256-bit token from the `ctl` file (see `ctl_paths`), which the
+//! folder's ACL lets only those who may control the beacon read. `OPENRMS_BEACON_CTL` selects
+//! that channel on any OS.
 //! No answer ever contains the API key; config.set can't change where the key is sent.
 
 use crate::config::{self, Config};
@@ -183,7 +186,28 @@ impl Ctl {
     }
 }
 
-/// Where the daemon listens, first first; the CLI tries them all.
+/// The loopback TCP control channel's file (`port\ntoken`): `OPENRMS_BEACON_CTL` on any OS (tests,
+/// or to pick it on Linux), else the Windows locations: the service's under %ProgramData%, a
+/// foreground `run`'s under %LOCALAPPDATA%. Empty on Linux without the override.
+pub fn ctl_paths() -> Vec<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = env("OPENRMS_BEACON_CTL") {
+        return vec![p];
+    }
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    v.extend(env("ProgramData").map(|d| d.join("openrms-beacon").join("ctl")));
+    v.extend(env("LOCALAPPDATA").map(|d| d.join("openrms-beacon").join("ctl")));
+    v
+}
+
+/// Where the daemon listens, first first; the CLI tries them all (Unix sockets).
 pub fn socket_paths() -> Vec<PathBuf> {
     let env = |k: &str| {
         std::env::var_os(k)
@@ -193,6 +217,9 @@ pub fn socket_paths() -> Vec<PathBuf> {
     if let Some(p) = env("OPENRMS_BEACON_SOCKET") {
         return vec![p];
     }
+    if !cfg!(unix) {
+        return Vec::new();
+    }
     let mut v = Vec::new();
     v.extend(env("RUNTIME_DIRECTORY").map(|d| d.join("ctl.sock")));
     v.extend(env("XDG_RUNTIME_DIR").map(|d| d.join("openrms-beacon").join("ctl.sock")));
@@ -200,10 +227,46 @@ pub fn socket_paths() -> Vec<PathBuf> {
     v
 }
 
+/// Start the control channel for `run`: loopback TCP + token on Windows (or with
+/// `OPENRMS_BEACON_CTL`), else the Unix socket. `service`: the Windows service's file location.
+/// Returns where it is, for the log and for `unlisten`.
+pub fn listen(ctl: Ctl, service: bool) -> std::io::Result<PathBuf> {
+    let tcp = ctl_paths();
+    if !tcp.is_empty() {
+        // The override, else the service's (first) or a foreground run's (second) location.
+        let path = match tcp.len() {
+            1 => tcp[0].clone(),
+            _ if service => tcp[0].clone(),
+            _ => tcp[1].clone(),
+        };
+        serve_tcp(&path, ctl)?;
+        return Ok(path);
+    }
+    let path = socket_paths()
+        .into_iter()
+        .next()
+        .ok_or_else(|| std::io::Error::other("no place for a control socket"))?;
+    serve(&path, ctl)?;
+    Ok(path)
+}
+
+/// One connection: request lines in, response lines out, 1 MiB at most.
+fn serve_conn(ctl: &Ctl, r: impl std::io::Read, mut w: impl std::io::Write) {
+    use std::io::{BufRead, BufReader};
+    for line in BufReader::new(r.take(1 << 20)).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if writeln!(w, "{}", ctl.handle_line(&line)).is_err() {
+            break;
+        }
+    }
+}
+
 /// Listen on `path` in the background.
 #[cfg(unix)]
 pub fn serve(path: &Path, ctl: Ctl) -> std::io::Result<()> {
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     if let Some(dir) = path.parent().filter(|d| !d.exists()) {
@@ -227,17 +290,8 @@ pub fn serve(path: &Path, ctl: Ctl) -> std::io::Result<()> {
         for s in l.incoming().flatten() {
             let ctl = ctl.clone();
             std::thread::spawn(move || {
-                let Ok(r) = s.try_clone() else { return };
-                let mut w = s;
-                // 1 MiB per connection is plenty for any request.
-                for line in BufReader::new(r.take(1 << 20)).lines() {
-                    let Ok(line) = line else { break };
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    if writeln!(w, "{}", ctl.handle_line(&line)).is_err() {
-                        break;
-                    }
+                if let Ok(r) = s.try_clone() {
+                    serve_conn(&ctl, r, s);
                 }
             });
         }
@@ -247,11 +301,115 @@ pub fn serve(path: &Path, ctl: Ctl) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub fn serve(_path: &Path, _ctl: Ctl) -> std::io::Result<()> {
-    // shortcut: Windows control (loopback TCP plus a token file) comes with the Windows Service phase.
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "the control socket is not available on Windows yet",
+        "no Unix sockets here; the control channel is loopback TCP (OPENRMS_BEACON_CTL)",
     ))
+}
+
+/// 256 random bits as hex.
+fn new_token() -> std::io::Result<String> {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| std::io::Error::other("no system randomness"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Compare without leaking where the first difference is.
+fn same_token(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// The TCP channel's handshake: the first line is the token; the answer is one line,
+/// `{"ok":true}` or an error (then the connection closes).
+fn handshake(token: &str, s: &mut (impl std::io::Read + std::io::Write)) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    let mut line = Vec::new();
+    // At most a token's length plus a newline is read here, so nothing after it is lost.
+    let ok = BufReader::with_capacity(1, (&mut *s).take(token.len() as u64 + 2))
+        .read_until(b'\n', &mut line)
+        .is_ok()
+        && same_token(line.trim_ascii(), token.as_bytes());
+    let reply = if ok {
+        r#"{"ok":true}"#
+    } else {
+        r#"{"ok":false,"error":"bad token"}"#
+    };
+    let _ = writeln!(s, "{reply}");
+    ok
+}
+
+/// Loopback TCP on an ephemeral port; `port\ntoken` written to `path` (readable by whoever may
+/// control the beacon: the folder's ACL decides). Refuses if a live beacon answers there.
+pub fn serve_tcp(path: &Path, ctl: Ctl) -> std::io::Result<()> {
+    use std::net::{Ipv4Addr, TcpListener};
+    if connect_tcp(path).is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "another beacon is already listening there",
+        ));
+    }
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let token = new_token()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{}\n{token}\n", l.local_addr()?.port()))?;
+    std::fs::rename(&tmp, path)?;
+    let ctl = Arc::new(ctl);
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            if !s.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+                continue; // bound to 127.0.0.1, so never; but never serve anyone else
+            }
+            let (ctl, token) = (ctl.clone(), token.clone());
+            std::thread::spawn(move || {
+                let mut s = s;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                if !handshake(&token, &mut s) {
+                    return;
+                }
+                let _ = s.set_read_timeout(None);
+                if let Ok(r) = s.try_clone() {
+                    serve_conn(&ctl, r, s);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Remove the TCP channel's file on a clean stop (only if it is still ours to remove).
+pub fn unlisten(path: &Path) {
+    if ctl_paths().iter().any(|p| p == path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Connect to the TCP channel described by `path` and pass the handshake; None if nothing (or
+/// not a beacon holding that token) answers there.
+fn connect_tcp(path: &Path) -> Option<std::net::TcpStream> {
+    use std::io::{BufRead, BufReader, Write};
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let token = lines.next()?.trim();
+    let mut s = std::net::TcpStream::connect_timeout(
+        &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    writeln!(s, "{token}").ok()?;
+    let mut ack = String::new();
+    BufReader::with_capacity(1, &mut s)
+        .read_line(&mut ack)
+        .ok()?;
+    let v: Value = serde_json::from_str(&ack).ok()?;
+    (v["ok"] == true).then_some(s)
 }
 
 pub enum CallError {
@@ -260,29 +418,47 @@ pub enum CallError {
     Failed(String),
 }
 
-/// Send one request to the running daemon and return its `result`.
-#[cfg(unix)]
+/// Send one request to the running daemon and return its `result`: over the TCP channel when
+/// one is configured (Windows, or `OPENRMS_BEACON_CTL`), else the Unix socket.
 pub fn request(method: &str, params: Value) -> Result<Value, CallError> {
+    let tcp = ctl_paths();
+    if !tcp.is_empty() {
+        let Some(s) = tcp.iter().find_map(|p| connect_tcp(p)) else {
+            return Err(CallError::NoDaemon(tcp));
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+        return request_on(s, method, params);
+    }
+    request_unix(method, params)
+}
+
+#[cfg(unix)]
+fn request_unix(method: &str, params: Value) -> Result<Value, CallError> {
     use std::os::unix::net::UnixStream;
     let paths = socket_paths();
     let Some(s) = paths.iter().find_map(|p| UnixStream::connect(p).ok()) else {
         return Err(CallError::NoDaemon(paths));
     };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     request_on(s, method, params)
 }
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+fn request_unix(_method: &str, _params: Value) -> Result<Value, CallError> {
+    Err(CallError::NoDaemon(Vec::new()))
+}
+
+/// One request on an open connection (handshake already done for TCP).
 pub fn request_on(
-    mut s: std::os::unix::net::UnixStream,
+    mut s: impl std::io::Read + std::io::Write,
     method: &str,
     params: Value,
 ) -> Result<Value, CallError> {
-    use std::io::{BufRead, BufReader, Write};
-    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+    use std::io::{BufRead, BufReader};
     let req = json!({"id": 1, "method": method, "params": params});
     writeln!(s, "{req}").map_err(|e| CallError::Failed(e.to_string()))?;
     let mut line = String::new();
-    BufReader::new(&s)
+    BufReader::new(&mut s)
         .read_line(&mut line)
         .map_err(|e| CallError::Failed(e.to_string()))?;
     let v: Value = serde_json::from_str(&line)
@@ -296,7 +472,77 @@ pub fn request_on(
     }
 }
 
-#[cfg(not(unix))]
-pub fn request(_method: &str, _params: Value) -> Result<Value, CallError> {
-    Err(CallError::NoDaemon(Vec::new()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    fn ctl(dir: &Path) -> Ctl {
+        let (tx, _rx) = channel();
+        std::mem::forget(_rx); // keep the channel open; these tests only ask for `status`
+        Ctl {
+            snapshot: Arc::new(Mutex::new(json!({"software": "test"}))),
+            tx,
+            cfg_path: dir.join("beacon.toml"),
+        }
+    }
+
+    #[test]
+    fn token_compare() {
+        assert!(same_token(b"abc", b"abc"));
+        assert!(!same_token(b"abc", b"abd"));
+        assert!(!same_token(b"abc", b"abcd"));
+        assert!(!same_token(b"", b"a"));
+        let t = new_token().unwrap();
+        assert_eq!(t.len(), 64);
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t, new_token().unwrap());
+    }
+
+    /// The Windows control channel, run here: loopback TCP, token first, then the same protocol.
+    #[test]
+    fn tcp_channel_with_token() {
+        let dir = std::env::temp_dir().join(format!("beacon-tcp-{}", std::process::id()));
+        let file = dir.join("ctl");
+        serve_tcp(&file, ctl(&dir)).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (port, token) = text.split_once('\n').unwrap();
+        let (port, token) = (port.parse::<u16>().unwrap(), token.trim());
+        assert_eq!(token.len(), 64);
+
+        let s = connect_tcp(&file).expect("handshake");
+        let r = request_on(s, "status", Value::Null).ok().unwrap();
+        assert_eq!(r["software"], "test");
+        // The token never comes back in an answer.
+        let s = connect_tcp(&file).unwrap();
+        let mut w = s.try_clone().unwrap();
+        writeln!(w, "{}", json!({"method": "status"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        assert!(!line.contains(token), "{line}");
+
+        // A wrong token, or a request without one: refused, and the connection closes.
+        for first in [
+            "0".repeat(64),
+            r#"{"method":"status"}"#.to_string(),
+            String::new(),
+        ] {
+            let mut raw = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            writeln!(raw, "{first}").unwrap();
+            let mut all = String::new();
+            let _ = std::io::Read::read_to_string(&mut raw, &mut all);
+            assert_eq!(
+                all.trim(),
+                r#"{"ok":false,"error":"bad token"}"#,
+                "{first:?}"
+            );
+        }
+        // A file naming a stale port or token: no beacon there.
+        std::fs::write(dir.join("stale"), format!("{port}\n{}\n", "f".repeat(64))).unwrap();
+        assert!(connect_tcp(&dir.join("stale")).is_none());
+        // A second beacon on the same file is refused.
+        let e = serve_tcp(&file, ctl(&dir)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
