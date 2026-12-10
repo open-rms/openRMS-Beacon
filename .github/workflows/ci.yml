@@ -25,6 +25,37 @@ jobs:
       - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings  # without the tui
       - run: cargo test --locked
 
+  # The desktop build (tray + window). Stable rustc is fine here; the msrv job keeps 1.85.1 honest
+  # for the default build, and the gui crates are pinned to versions that build on it.
+  gui:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --features gui
+      - run: cargo clippy --all-targets --locked --features gui -- -D warnings
+      - run: cargo test --locked --features gui  # pure logic; no display needed
+
+  # Advisories (e.g. the unmaintained gtk3 bindings under tray-icon): reported, never blocking.
+  audit:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
   # Its own job, so it reports even when the Rust tests fail.
   shellcheck:
     runs-on: ubuntu-latest

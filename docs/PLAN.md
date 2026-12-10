@@ -173,6 +173,32 @@ gained per-node `limiter` (`sentLastHour`, `hourlyCap`, `failures`, `nextBeat`, 
 ratatui's TestBackend against snapshots in `src/tui_snapshots/` (`UPDATE_SNAPSHOTS=1` rewrites
 them) and drive the declare form end to end over a real socket and the mock Atlas.
 
+## Tray and window (phase 3, 2026-12-09)
+Feature `gui` (off by default; the headless/Pi build and the 1.85.1 job never see it):
+`tray-icon =0.24.2` (feature `gtk`, no `libxdo`) and `eframe =0.32.3` (glow, accesskit,
+wayland, x11), pinned with `=` because tray-icon 0.25+ needs rustc 1.90 and eframe 0.33+ 1.88.
+`gui` implies `tui`: the window draws the TUI's view-model (`tui::App`: status lines, channels,
+declare, config set/save), so both say the same things.
+- `src/tray.rs`: `level(status)` (ok / warning / error / not running, with reasons in words),
+  `menu(host, level)` (the exact menu, enabled/checked from the unit's state), icon shapes, and
+  start-at-login (XDG autostart: a per-user entry, `Hidden=true` to turn off the system one;
+  Windows: `reg` on HKCU\...\Run). Linux runs the GTK main loop (tray-icon's own); Windows pumps
+  messages. Service verbs go through `service::control` on a thread (polkit may prompt; the
+  rule allows start/stop/restart for the group, enable/disable may ask for a password). No
+  StatusNotifierWatcher on the session bus (checked over gio): print the GNOME hint and run the
+  window instead (close = exit).
+- `src/gui.rs`: egui window as a child of the tray (one at a time; the tray writes `focus` to
+  its stdin). Sign in runs `login --no-browser` as a child and shows its output.
+- `service install` writes the tray's autostart entry only in gui builds, unless
+  `--no-gui-autostart`; uninstall removes it.
+- Release: `openrms-beacon-gui-<ver>-linux-x86_64` (glibc, built on Ubuntu 22.04) and
+  `-windows-x86_64`; the musl assets stay the default for `install.sh`. No aarch64 desktop asset:
+  GTK doesn't cross-build with zig, and arm runners aren't free for private repos.
+- **Known risk:** tray-icon uses the gtk-rs GTK 3 bindings (0.18), which RustSec lists as
+  unmaintained (gtk3-rs advisories). No version of tray-icon avoids them. If that becomes a
+  problem: `ksni` (pure-Rust StatusNotifierItem over D-Bus, rust-version 1.80) on Linux, keeping
+  tray-icon on Windows. CI runs `cargo audit` as an advisory, non-blocking job.
+
 ## Milestones
 - **v0.1**: config + pasted key, rigctld `f` poll, heartbeat (frequency, modem, busy, software),
   node id lookup, `check` subcommand (validates config, key, rigctld, Atlas reachability without

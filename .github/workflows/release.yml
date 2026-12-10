@@ -3,6 +3,9 @@
 #   openrms-beacon-<ver>-<os>-<arch>/ with the binary, LICENSE, README.md, beacon.example.toml, packaging/.
 # Linux targets are static musl builds via cargo-zigbuild (no arm runner or cross needed; they run
 # on any glibc or musl distro, e.g. Debian 13 on a Pi 5); armv6 and riscv64 are best effort.
+# openrms-beacon-gui-<ver>-<os>-x86_64 adds the tray and window (Linux: glibc + GTK 3 needed);
+# no aarch64 desktop build: GTK can't be cross-built with zig, and arm runners aren't free for
+# private repos.
 # cargo test runs natively on Linux and Windows first; publish waits for it.
 name: release
 
@@ -38,6 +41,10 @@ jobs:
           - { target: riscv64gc-unknown-linux-musl, os: linux, arch: riscv64, runner: ubuntu-latest, best_effort: true }
           - { target: x86_64-pc-windows-msvc, os: windows, arch: x86_64, runner: windows-latest }
           - { target: aarch64-pc-windows-msvc, os: windows, arch: aarch64, runner: windows-latest }
+          # Desktop builds with the tray and window (feature gui). Linux: glibc, not musl, because
+          # GTK can't be linked statically; built on 22.04 so it runs on glibc 2.35 and newer.
+          - { target: x86_64-unknown-linux-gnu, os: linux, arch: x86_64, runner: ubuntu-22.04, gui: true }
+          - { target: x86_64-pc-windows-msvc, os: windows, arch: x86_64, runner: windows-latest, gui: true }
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.best_effort == true }}
     env:
@@ -48,24 +55,31 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Zig and cargo-zigbuild
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && !matrix.gui
         run: |
           python3 -m pip install --user --break-system-packages ziglang
           cargo install --locked cargo-zigbuild
       - name: Build (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && !matrix.gui
         run: cargo zigbuild --release --locked --target "$TARGET"
+      - name: Build (Linux desktop, glibc + GTK 3)
+        if: matrix.os == 'linux' && matrix.gui
+        run: |
+          sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+          cargo build --release --locked --features gui --target "$TARGET"
       - name: Build (Windows, static CRT)
         if: matrix.os == 'windows'
         shell: bash
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --target "$TARGET"
+          FEATURES: ${{ matrix.gui && '--features gui' || '' }}
+        run: cargo build --release --locked $FEATURES --target "$TARGET"
       - name: Package
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          name="openrms-beacon-${ver}-${{ matrix.os }}-${{ matrix.arch }}"
+          # Desktop builds are openrms-beacon-gui-...; install.sh fetches only the headless ones.
+          name="openrms-beacon${{ matrix.gui && '-gui' || '' }}-${ver}-${{ matrix.os }}-${{ matrix.arch }}"
           exe=""; [ "${{ matrix.os }}" = windows ] && exe=".exe"
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/openrms-beacon$exe" "dist/$name/"
@@ -76,7 +90,7 @@ jobs:
           ls -la
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.os }}-${{ matrix.arch }}
+          name: ${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gui && '-gui' || '' }}
           path: dist/*
 
   publish:

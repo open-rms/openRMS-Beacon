@@ -88,6 +88,33 @@ Or build it: `cargo build --release --locked` (Rust **1.85 or newer**, so Debian
 `rustc` works; keep `--locked`, since newer versions of some dependencies need a newer Rust. Plus a C compiler: rustls uses `ring`, which has
 some C; the release builds use MSVC on Windows and `cargo zigbuild` for Linux).
 
+### Desktop: tray and window
+
+Each release has two kinds of archive:
+
+- `openrms-beacon-<ver>-linux-<arch>.tar.gz` / `-windows-<arch>.zip`: the **headless** build
+  (daemon, CLI, `tui`). Static on Linux, runs anywhere, Raspberry Pi included. `install.sh`
+  installs this one. Pick it for servers, Pis and SSH-only machines.
+- `openrms-beacon-gui-<ver>-linux-x86_64.tar.gz` / `-windows-x86_64.zip`: the same plus the
+  **tray icon** (`openrms-beacon tray`) and the **window** (`openrms-beacon gui`). Linux needs
+  glibc 2.35+ and GTK 3 (`libgtk-3-0`, plus `libayatana-appindicator3-1` for the tray icon).
+  There is no aarch64 desktop build yet.
+
+With the desktop build, `service install` also starts the tray at desktop login for every user
+(`/etc/xdg/autostart/openrms-beacon-tray.desktop`, or `~/.config/autostart/` with `--user`);
+`--no-gui-autostart` skips that. The tray's colour **and shape** show the state (green circle:
+ok; amber triangle: a warning such as a rigctld error, `frequency_unlisted` or a declared
+state; red crossed circle: an error such as failed heartbeats; grey ring: not running), and its
+tooltip says why. Its menu: Open GUI, Open config, Start/Stop/Restart service, Start on boot,
+Start tray at login, Exit tray (exits only the tray; the beacon keeps running). The window has
+the TUI's screens plus Sign in (runs `login` and shows the address and code). Both only talk to
+the beacon's control socket; neither ever reads the key.
+
+Linux trays need a StatusNotifier host (KDE, most panels such as waybar; on **GNOME** install the
+"AppIndicator and KStatusNotifierItem Support" extension). Without one, `tray` opens the window
+instead. Build it yourself with `cargo build --release --locked --features gui` (Debian:
+`apt install pkg-config libgtk-3-dev`).
+
 ## Key
 
 The easy way, once `beacon.toml` exists (see Config):
