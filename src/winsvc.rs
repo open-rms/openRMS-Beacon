@@ -99,6 +99,11 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 /// Installed, start at boot, running: the service as the service manager sees it.
 pub fn state() -> (bool, Option<bool>, Option<bool>) {
+    let (installed, auto, st) = raw_state();
+    (installed, auto, st.map(|s| s == ServiceState::Running))
+}
+
+fn raw_state() -> (bool, Option<bool>, Option<ServiceState>) {
     let Ok(m) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
         return (false, None, None);
     };
@@ -112,11 +117,8 @@ pub fn state() -> (bool, Option<bool>, Option<bool>) {
         .query_config()
         .ok()
         .map(|c| c.start_type == ServiceStartType::AutoStart);
-    let running = s
-        .query_status()
-        .ok()
-        .map(|st| st.current_state == ServiceState::Running);
-    (true, auto, running)
+    let st = s.query_status().ok().map(|st| st.current_state);
+    (true, auto, st)
 }
 
 fn bin_path() -> Option<String> {
@@ -125,16 +127,24 @@ fn bin_path() -> Option<String> {
     Some(s.query_config().ok()?.executable_path.display().to_string())
 }
 
-/// Poll the service state until `want` (true: running, false: stopped) or the time is up.
+/// Poll until the service is STOPPED (`want` false; STOP_PENDING is not stopped) or RUNNING
+/// and still running 2 s later (`want` true: RUNNING is reported before the config is read, and
+/// a config or key error stops it right after), or the time is up.
 fn wait_for(want: bool, secs: u64) -> bool {
     let until = Instant::now() + Duration::from_secs(secs);
+    let mut running_since: Option<Instant> = None;
     loop {
-        let (installed, _, running) = state();
-        if !installed && !want {
+        let (installed, _, st) = raw_state();
+        if !want && (!installed || st == Some(ServiceState::Stopped)) {
             return true;
         }
-        if running == Some(want) {
-            return true;
+        if want && st == Some(ServiceState::Running) {
+            let t = *running_since.get_or_insert_with(Instant::now);
+            if t.elapsed() >= Duration::from_secs(2) {
+                return true;
+            }
+        } else {
+            running_since = None;
         }
         if Instant::now() > until {
             return false;
@@ -215,10 +225,20 @@ impl crate::winplan::System for Windows {
     fn run(&self, s: &Step) -> Result<(), String> {
         match s {
             Step::Run(a) => {
-                let o = Command::new(&a[0])
-                    .args(&a[1..])
-                    .output()
-                    .map_err(|e| format!("{}: {e}", a[0]))?;
+                let start = a.get(1).is_some_and(|v| v == "start");
+                let mut tries = 0;
+                let o = loop {
+                    let o = Command::new(&a[0])
+                        .args(&a[1..])
+                        .output()
+                        .map_err(|e| format!("{}: {e}", a[0]))?;
+                    // sc start right after a stop can still see the old process: try again.
+                    tries += 1;
+                    if o.status.success() || !start || tries >= 5 {
+                        break o;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                };
                 if o.status.success() {
                     return Ok(());
                 }
@@ -241,8 +261,9 @@ impl crate::winplan::System for Windows {
                 .ok_or_else(|| format!("{NAME} did not stop within 30 s")),
             Step::Later(a) => {
                 use std::os::windows::process::CommandExt;
+                // cmd.exe doesn't understand Rust's \" escaping: hand it the line as written.
                 Command::new(&a[0])
-                    .args(&a[1..])
+                    .raw_arg(a[1..].join(" "))
                     .creation_flags(0x0000_0008 | 0x0800_0000) // DETACHED_PROCESS | CREATE_NO_WINDOW
                     .spawn()
                     .map(|_| ())
@@ -257,14 +278,9 @@ impl crate::winplan::System for Windows {
     }
 }
 
-/// `net session` needs an administrator (an elevated token).
+/// Whether we may create services: exactly what install needs (an elevated administrator).
 pub fn is_admin() -> bool {
-    Command::new("net")
-        .arg("session")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE).is_ok()
 }
 
 /// start, stop, restart (any interactive user: the service's SDDL), enable, disable
