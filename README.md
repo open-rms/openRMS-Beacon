@@ -214,6 +214,26 @@ node and whether it is marked down; heartbeats while marked log "still marked do
 beacon running, `status down|offline|ok` works directly with the key. The other commands print how to start the beacon and exit with code 3. No answer on
 the socket ever contains the key.
 
+### Terminal view
+
+`openrms-beacon tui` is a full-screen, keyboard-driven view of the running beacon over the same
+socket (it works over SSH and never reads the key). Screens, switched with Tab or 1-5:
+
+- **Status**: per node, the last heartbeat (age, result, Atlas warnings), the rate limiter, key
+  expiry, Atlas's listing status and any declared state.
+- **Channels**: the configured channels with the live dial frequency (when
+  `report_frequency` is on), the matching channel highlighted, detection, and a hint when Atlas
+  says `frequency_unlisted`.
+- **Log**: follows the log; Up/Down/PgUp/PgDn scroll, End follows again.
+- **Declare state**: down/offline/ok, note and until (same forms as `--until`, checked as you
+  type); `s` submits, `c` clears.
+- **Config**: the main settings, edited in place through `config set` (errors shown); `e` opens
+  `$VISUAL`/`$EDITOR` on the whole file and saves it through the beacon.
+
+It refreshes every 2 seconds (Atlas itself is asked once a minute, or on `r`), keeps retrying
+when the beacon is not running, and prints `status` instead when stdout is not a terminal. It is
+in the default build; `cargo build --no-default-features` leaves it out.
+
 Running in the background:
 
 - Linux: `packaging/systemd/openrms-beacon.service` (install steps in the file; logs in journald)

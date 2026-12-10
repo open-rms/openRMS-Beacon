@@ -22,6 +22,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --locked --features procs -- -D warnings  # optional feature, not released
+      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings  # without the tui
       - run: cargo test --locked
 
   # Its own job, so it reports even when the Rust tests fail.
@@ -42,3 +43,4 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo test --locked
       - run: cargo test --locked --features procs
+      - run: cargo build --release --locked --no-default-features

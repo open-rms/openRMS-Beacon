@@ -97,7 +97,7 @@ Windows service mode unless asked. Key storage: a file with tight permissions ev
 ## Daemon, control and install (phase 1, 2026-12-09)
 Decisions (coordinator, user-confirmed): one shipped binary `openrms-beacon`. Cargo feature `gui`
 adds a tray and an egui window to the same binary (`tray` and `gui` subcommands exist only in that
-build); the default build is daemon + CLI (+ TUI later), never pulls GUI crates, and must build and
+build); the default build is daemon + CLI + TUI (feature `tui`, default on), never pulls GUI crates, and must build and
 test on rustc 1.85.1. "Start on boot" is the daemon/service; "start the tray at login" is
 separate. Windows gets a real Windows Service in a later phase. The daemon may rewrite its own
 config atomically. One daemon may serve several nodes (state is per node; config still allows one
@@ -161,6 +161,17 @@ openrms-beacon service status [--json]
   fatal), installs the binary to `/usr/local/bin` (or `~/.local/bin` with `--user`), then runs
   `openrms-beacon service install` with the remaining flags passed through. `install.ps1`: the
   same for Windows once the Windows Service exists (stub with the plan until then).
+
+## TUI (phase 2, 2026-12-09)
+`openrms-beacon tui` (`src/tui.rs`, feature `tui`, default on): ratatui 0.29 with its crossterm
+0.28 re-export (ratatui 0.30 needs rustc 1.86+; no C deps). A pure client of the control socket:
+`status`, `logs.tail` and `config.get` every 2 s; `state.get` (asks Atlas) on start, on `r`, after a
+declare and once a minute; `state.set`/`state.clear` and `config.set` from the forms. The snapshot
+gained per-node `limiter` (`sentLastHour`, `hourlyCap`, `failures`, `nextBeat`, `holdUntil`) and
+`channels` (`modem`, `frequencyHz`, `host`, `current`; same 3 kHz match as the heartbeat's modem).
+`App` (state) / `draw` / `on_key` take the transport and the clock as arguments; tests render with
+ratatui's TestBackend against snapshots in `src/tui_snapshots/` (`UPDATE_SNAPSHOTS=1` rewrites
+them) and drive the declare form end to end over a real socket and the mock Atlas.
 
 ## Milestones
 - **v0.1**: config + pasted key, rigctld `f` poll, heartbeat (frequency, modem, busy, software),
