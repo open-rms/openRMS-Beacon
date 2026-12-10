@@ -20,6 +20,10 @@ heartbeat_s = 120           # at least 60
 report_frequency = false
 report_busy = false         # accepted, not yet sent (busy can't be observed yet)
 report_detected = false     # send which configured modems are running (needs [detect] enabled)
+# Channels with Atlas: "off", "pull" (Atlas's list is used; local-only rows kept) or "push"
+# (the list below goes to Atlas; nothing there is ever deleted). docs/channels.md has the rule.
+sync_channels = "off"
+sync_every_h = 6
 
 [detect]
 # Checks which local TCP ports are listening; never connects to them. Linux and Windows only.
@@ -32,8 +36,11 @@ callsign = "N0CALL-10"
 id = ""                     # empty: looked up by callsign (GET /api/v1/me/gateways)
 
   # Channels name the modem in heartbeats: the channel within 3 kHz of the dial, or the
-  # modem when every channel uses the same one. Modem ids: openRMS-Spec atlas/modes.md.
+  # modem when every channel uses the same one. Easier: `openrms-beacon channels add ...` or
+  # `channels pull`. Modem ids and variants: docs/configuration.md.
   [[node.channel]]
   modem = "vara-hf"
+  variant = "2300"            # optional; from Atlas's list for the modem
   frequency_hz = 7101500
+  # service_code = "PUBLIC"   # default PUBLIC (Mercury, XARA, ... use their own code)
   # host = "127.0.0.1:8300"  # where detection looks (default: the modem's usual local port)

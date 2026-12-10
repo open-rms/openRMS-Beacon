@@ -1,0 +1,108 @@
+# Install
+
+`openrms-beacon` runs on Linux (x86_64, aarch64, and best effort armv7, armv6, riscv64) and
+Windows (x86_64, aarch64). macOS is not a target.
+
+## Which download
+
+Each release has two kinds of archive:
+
+- **Headless** (`openrms-beacon-<version>-linux-<arch>.tar.gz`, `-windows-<arch>.zip`): the
+  beacon, the command line and the terminal view. Static on Linux, so it runs anywhere,
+  Raspberry Pi included. Pick it for servers, Pis and machines you reach over SSH.
+- **Desktop** (`openrms-beacon-gui-<version>-linux-x86_64.tar.gz`, `-windows-x86_64.zip`): the
+  same plus the tray icon and the window. Linux needs glibc 2.35 or newer and GTK 3
+  (`libgtk-3-0`, and `libayatana-appindicator3-1` for the tray icon). x86_64 only for now.
+
+Check the download against the release's `sha256sums.txt`. The binaries are not signed yet: on
+Windows, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run
+anyway**.
+
+## Linux: one command
+
+`install.sh` downloads the headless build for this machine, checks it, installs
+`/usr/local/bin/openrms-beacon` and sets up the service. It never prompts, so it works over SSH
+and from Ansible:
+
+```
+sudo sh install.sh --version 0.3.0 --callsign N0CALL-10 --key-from-env ORMK_KEY
+sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # a binary you copied
+sh install.sh --user --version 0.3.0 --callsign N0CALL-10              # no root: a user service
+```
+
+The same installer is built into the binary:
+
+```
+sudo openrms-beacon service install --yes --callsign N0CALL-10 --key-from-env ORMK_KEY
+     [--user] [--config beacon.toml] [--atlas-url URL] [--rigctld host:port] [--key-file FILE]
+     [--no-start] [--enable | --no-enable] [--no-gui-autostart] [--dry-run] [--json]
+sudo openrms-beacon service uninstall --yes [--purge]
+openrms-beacon service start|stop|restart|enable|disable|status [--user]
+```
+
+It creates the `openrms-beacon` system user, `/etc/openrms-beacon/beacon.toml` (all reports
+off), the key in `/var/lib/openrms-beacon/key`, the systemd unit, and a polkit rule so members of
+the `openrms-beacon` group can start, stop and restart the service and use its control socket:
+
+```
+sudo usermod -aG openrms-beacon $USER     # then log out and in again
+```
+
+Running it again with the same flags changes nothing; changed flags rewrite only what changed
+(the old config is kept as `.bak`). `--dry-run` shows every step without doing it. Exit codes:
+0 done, 1 failed, 2 refused (no `--yes`, not root, a missing flag), 3 installed but not running
+(no key yet, or it failed to start: see `journalctl -u openrms-beacon`).
+
+With the desktop build, `service install` also starts the tray at desktop login for every user
+(`--user`: for you only); `--no-gui-autostart` skips that.
+
+## Windows
+
+Unpack the zip, put `openrms-beacon.exe` somewhere permanent, create
+`%APPDATA%\openrms-beacon\beacon.toml` from `beacon.example.toml`, and sign in (below). Run it at
+log on with Task Scheduler (VARA and rigctld usually run only while you are logged in) or as a
+service with WinSW: see `packaging/windows/README.md` in the release. The control socket is
+Linux-only for now, so on Windows `status`, `logs`, `reload` and the TUI can't reach a running
+beacon yet; `channels` commands change the file directly (restart the beacon to use them).
+
+## The key
+
+The beacon needs an openRMS Atlas API key. The easy way, once `beacon.toml` exists:
+
+```
+openrms-beacon login
+# for the service:
+sudo -u openrms-beacon openrms-beacon --config /etc/openrms-beacon/beacon.toml login
+```
+
+It prints a web address and a code. Open the address on any device, sign in to openRMS and enter
+the code. The beacon then makes its own key (90 days, renews itself 30 days before it expires)
+and saves it as `key_file` next to the config, readable only by its owner. Neither the sign-in
+nor the key is ever printed or logged. The window has a **Sign in** screen that does the same.
+
+Or make one by hand at https://auth.openrms.dev/keys for the **Atlas** audience with the scopes
+`heartbeat`, `gateways:read` and `gateways:write` (needed for channel push and declaring the
+gateway down), save it as the file `key` next to `beacon.toml` (`chmod 600 key`), or put it in
+the `ORMK_KEY` environment variable. Keys made by hand don't renew themselves: the beacon warns
+14 and 3 days before one expires.
+
+## Check it
+
+```
+openrms-beacon check     # config, key, rigctld and Atlas, and which gateway it found; sends nothing
+openrms-beacon run       # in the foreground, logging to the terminal (the service does this for you)
+openrms-beacon status    # what the running beacon is doing
+```
+
+Next: [turn on the reports you want](configuration.md#beacon-what-is-sent) and [set up your
+channels](channels.md).
+
+## Build it yourself
+
+Rust 1.85 or newer (Debian 13's packaged `rustc` works) and a C compiler:
+
+```
+cargo build --release --locked                     # headless
+cargo build --release --locked --features gui      # desktop (Debian: apt install pkg-config libgtk-3-dev)
+cargo build --release --locked --no-default-features   # smallest: no terminal view
+```

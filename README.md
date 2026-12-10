@@ -8,7 +8,8 @@ optionally `rigctld`. **Status:** v0.2. **License:** MIT.
 
 Runs on Linux and Windows (x86_64, aarch64, and best-effort armv7/armv6/riscv64); macOS is not
 a target yet.
-Design and milestones: `docs/PLAN.md`.
+**User guide: [`docs/`](docs/README.md)** (install, configuration reference, channels and sync,
+declared state, tray/TUI/GUI, troubleshooting). Design and milestones: `docs/PLAN.md`.
 
 ## What it sends
 
@@ -134,8 +135,8 @@ untouched. Neither the sign-in token nor the key is ever printed or logged. `[at
 chooses the Accounts server (default `https://auth.openrms.dev`).
 
 Or by hand: mint a key at **https://auth.openrms.dev/keys** for the **Atlas** audience with the
-scopes `heartbeat`, `gateways:read` and `gateways:write` (`gateways:write` is for channel sync
-later). Save it, one line, as the file `key` next to `beacon.toml` (`chmod 600 key`; the beacon
+scopes `heartbeat`, `gateways:read` and `gateways:write` (`gateways:write` is for channel push
+and declaring the gateway down). Save it, one line, as the file `key` next to `beacon.toml` (`chmod 600 key`; the beacon
 refuses a key file others can read on Linux). Or set the `ORMK_KEY` environment variable, which
 wins over the file. The key never goes in `beacon.toml` (a config containing one is refused).
 
@@ -226,7 +227,12 @@ openrms-beacon config set beacon.report_frequency true   # validated, saved atom
 openrms-beacon status down --note "PA replacement" --until 3d   # declared on Atlas
 openrms-beacon status offline         # off the air
 openrms-beacon status ok              # back on the air (clears the declared state)
+openrms-beacon channels list|add|edit|remove   # channels without editing the file
+openrms-beacon channels pull|push [--yes]      # with Atlas; shows the change first
 ```
+
+Channels and sync with Atlas (`[beacon] sync_channels = "off" | "pull" | "push"`), including the
+conflict rule: [`docs/channels.md`](docs/channels.md).
 
 `config set` keeps the old file as `beacon.toml.bak` and does not keep comments. It refuses
 `atlas.url`, `atlas.issuer` and `atlas.key_file`: where the key is sent can only be changed by
@@ -250,9 +256,10 @@ socket (it works over SSH and never reads the key). Screens, switched with Tab o
 
 - **Status**: per node, the last heartbeat (age, result, Atlas warnings), the rate limiter, key
   expiry, Atlas's listing status and any declared state.
-- **Channels**: the configured channels with the live dial frequency (when
-  `report_frequency` is on), the matching channel highlighted, detection, and a hint when Atlas
-  says `frequency_unlisted`.
+- **Channels**: the channels (config and, with sync pull, Atlas's) with where each comes from,
+  the live dial frequency (when `report_frequency` is on), the matching channel highlighted,
+  detection, and a hint when Atlas says `frequency_unlisted`; `a` add, Enter edit, `d` delete,
+  `p`/`u` pull/push preview, `y` apply.
 - **Log**: follows the log; Up/Down/PgUp/PgDn scroll, End follows again.
 - **Declare state**: down/offline/ok, note and until (same forms as `--until`, checked as you
   type); `s` submits, `c` clears.

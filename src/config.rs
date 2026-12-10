@@ -95,7 +95,7 @@ pub const MODEMS: &[&str] = &[
     "other",
 ];
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub atlas: Atlas,
@@ -105,7 +105,7 @@ pub struct Config {
     pub node: Vec<Node>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Atlas {
     pub url: String,
@@ -124,7 +124,7 @@ impl Default for Atlas {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Rig {
     pub rigctld: String,
@@ -140,7 +140,7 @@ impl Default for Rig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Beacon {
     pub heartbeat_s: u64,
@@ -166,7 +166,7 @@ impl Default for Beacon {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Detect {
     pub enabled: bool,
@@ -185,7 +185,7 @@ impl Default for Detect {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 pub struct Node {
     pub callsign: String,
     /// Empty: look the id up by callsign via GET /api/v1/me/gateways.
@@ -666,6 +666,50 @@ pub fn check_private(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/configuration.md names every key the config takes (and no key it doesn't).
+    #[test]
+    fn config_reference_matches_the_structs() {
+        let mut cfg = Config::default();
+        cfg.node.push(Node {
+            callsign: "A".into(),
+            channel: vec![Channel {
+                variant: Some("x".into()),
+                frequency_hz: Some(1),
+                service_code: Some("x".into()),
+                host: Some("x".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let doc: toml::Table = toml::to_string(&cfg).unwrap().parse().unwrap();
+        let mut keys = Vec::new();
+        for (sect, v) in &doc {
+            let t = match v {
+                toml::Value::Array(a) => a[0].as_table().unwrap(),
+                v => v.as_table().unwrap(),
+            };
+            for (k, v) in t {
+                match v {
+                    toml::Value::Array(a) => {
+                        for k2 in a[0].as_table().unwrap().keys() {
+                            keys.push(format!("{sect}.{k}.{k2}"));
+                        }
+                    }
+                    _ => keys.push(format!("{sect}.{k}")),
+                }
+            }
+        }
+        let md = include_str!("../docs/configuration.md");
+        for k in &keys {
+            assert!(
+                md.contains(&format!("`{k}`")),
+                "docs/configuration.md lacks `{k}`"
+            );
+        }
+        let documented = md.lines().filter(|l| l.starts_with("| `")).count();
+        assert_eq!(documented, keys.len(), "one table row per key: {keys:?}");
+    }
 
     #[test]
     fn frequencies() {
