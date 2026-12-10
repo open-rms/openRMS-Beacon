@@ -1021,7 +1021,7 @@ fn channels_edit_pull_and_push_over_the_socket() {
     assert!(
         refuse("channels.set", json!({"channels": [], "base": base})).contains("changed since")
     );
-    assert!(refuse("channels.set", json!({"channels": [{"modem": "mercury", "frequency_hz": 7_000_000, "service_code": "PUBLIC"}]})).contains("names the modem"));
+    assert!(refuse("channels.set", json!({"channels": [{"modem": "vara-hf", "frequency_hz": 7_000_000, "service_code": "XARA"}]})).contains("names the modem"));
     assert_eq!(file().node[0].channel.len(), 2);
 
     // Pull: preview changes nothing; apply adds Atlas's row and keeps ours.
@@ -1201,4 +1201,14 @@ fn sync_pull_feeds_matching_and_survives_a_failed_fetch() {
         b.status()["nodes"][0]["channels"].as_array().unwrap().len(),
         3
     );
+    // Back to off: the config's list again.
+    b.cfg.beacon.sync_channels = crate::config::Sync::Off;
+    b.tick(t + s(7 * 3600 + 200));
+    let o: Vec<_> = b.status()["nodes"][0]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["origin"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(o, ["local", "local"]);
 }

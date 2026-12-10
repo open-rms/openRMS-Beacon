@@ -9,7 +9,7 @@ The beacon reads one TOML file, `beacon.toml`. It looks for `--config <file>`, t
 | Linux, the service | `/etc/openrms-beacon/` |
 | Windows | `%APPDATA%\openrms-beacon\`, then `%ProgramData%\openrms-beacon\` |
 
-Start from [`beacon.example.toml`](../beacon.example.toml), or let `service install` write one.
+Start from `beacon.example.toml` (in every release archive), or let `service install` write one.
 You rarely need to edit the file by hand: `openrms-beacon config set <key> <value>` changes one
 value, `openrms-beacon channels ...` manages channels (see [Channels](channels.md)), and the
 terminal and desktop views edit both. Every change made that way is checked first, saved
@@ -80,7 +80,7 @@ Atlas. See [Channels and sync](channels.md) for what they are used for.
 | `node.channel.modem` | (required) | Atlas modem id: `packet`, `robust-packet`, `pactor`, `ardop`, `vara-hf`, `vara-fm`, `mercury`, `xara`, `data2g`, `aether-hf`, `whale`, `vardefm`, `modem73`, `ion-hf`, `freedata`, `other`. |
 | `node.channel.variant` | none | The modem's variant, from Atlas's list for that modem (table below). Modems without a list take any text up to 32 characters. |
 | `node.channel.frequency_hz` | none | Dial frequency in Hz, 100 kHz to 1.3 GHz. A channel without one only names the modem: it is never matched by frequency and never pushed to Atlas. |
-| `node.channel.service_code` | `PUBLIC`, or the modem's own | Atlas service code: 1 to 16 capital letters or digits. Mercury, XARA, Data2G, Aether HF, modem73, ION HF and VardeFM channels are listed under their own code (`MERCURY`, `XARA`, `DATA2G`, `AETHER`, `MODEM73`, `IONHF`, `VARDEFM`), and those codes can't be used for other modems: the service code names the modem. |
+| `node.channel.service_code` | `PUBLIC` | Atlas service code: 1 to 16 capital letters or digits. The service code names the modem: `MERCURY`, `XARA`, `DATA2G`, `AETHER`, `MODEM73`, `IONHF` and `VARDEFM` mean those modems and can't be used for others. (Atlas publishes Mercury, XARA and Data2G channels under their own code even if you choose `PUBLIC`.) |
 | `node.channel.host` | the modem's usual port | Where detection looks for the modem, `host:port` on this machine. Stays local: never sent to Atlas. |
 
 Variants Atlas accepts:

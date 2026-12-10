@@ -125,6 +125,9 @@ pub struct App {
     pub form: Option<ChanForm>,
     pub chan_delete: Option<usize>,
     pub preview: Option<(&'static str, Value)>,
+    /// The config's channels when the form opened or delete was asked: what the change is
+    /// made to, and the `base` the beacon checks (so a change made meanwhile is refused).
+    pub chan_base: Vec<crate::config::Channel>,
 }
 
 /// The channel add/edit form. `index`: the config row being edited, None for a new one.
@@ -142,7 +145,7 @@ pub const FORM_HINTS: [&str; 5] = [
     "vara-hf, vara-fm, ardop, packet, pactor, mercury, ...",
     "e.g. 2300 (VARA HF), NARROW/WIDE (VARA FM); may be empty",
     "14.110 (MHz), 14110kHz or 14110000 (Hz)",
-    "empty: PUBLIC (Mercury, XARA... their own)",
+    "empty: PUBLIC; MERCURY, XARA... only for those modems",
     "the modem's local host:port, for detection; may be empty",
 ];
 
@@ -182,6 +185,7 @@ impl App {
             form: None,
             chan_delete: None,
             preview: None,
+            chan_base: Vec::new(),
         }
     }
 
@@ -345,7 +349,7 @@ impl App {
             KeyCode::Char('a') => self.form_open(None),
             KeyCode::Enter | KeyCode::Char('e') if sel.is_some() => self.form_open(sel),
             KeyCode::Char('d') if sel.is_some() => {
-                self.chan_delete = sel;
+                self.delete_ask(sel);
                 self.msg = Some((
                     true,
                     "delete this channel from the config? y deletes, any other key keeps it".into(),
@@ -468,10 +472,17 @@ impl App {
         rows
     }
 
+    /// Ask before deleting config row `index` (the list is taken now).
+    pub fn delete_ask(&mut self, index: Option<usize>) {
+        self.chan_base = self.config_channels();
+        self.chan_delete = index;
+    }
+
     /// Open the form on config row `index`, or empty for a new channel.
     pub fn form_open(&mut self, index: Option<usize>) {
+        self.chan_base = self.config_channels();
         let fields = index
-            .and_then(|i| self.config_channels().get(i).map(crate::channels::fields))
+            .and_then(|i| self.chan_base.get(i).map(crate::channels::fields))
             .unwrap_or_default();
         self.form = Some(ChanForm {
             index,
@@ -491,7 +502,7 @@ impl App {
                 return;
             }
         };
-        let base = self.config_channels();
+        let base = self.chan_base.clone();
         let mut list = base.clone();
         match f.index {
             Some(i) if i < list.len() => list[i] = c,
@@ -507,7 +518,7 @@ impl App {
     }
 
     pub fn chan_remove(&mut self, i: usize, req: &mut Req, now: u64) {
-        let base = self.config_channels();
+        let base = self.chan_base.clone();
         let mut list = base.clone();
         if i >= list.len() {
             return;
@@ -1608,12 +1619,12 @@ mod tests {
         // A bad row never leaves; a refusal keeps the form open with the reason.
         c.borrow_mut().clear();
         key(&mut a, &c, KeyCode::Char('a'));
-        typing(&mut a, &c, "mercury");
+        typing(&mut a, &c, "vara-hf");
         key(&mut a, &c, KeyCode::Down);
         key(&mut a, &c, KeyCode::Down);
         typing(&mut a, &c, "14.1");
         key(&mut a, &c, KeyCode::Down);
-        typing(&mut a, &c, "public");
+        typing(&mut a, &c, "mercury");
         key(&mut a, &c, KeyCode::Enter);
         assert!(
             a.form
@@ -1679,6 +1690,32 @@ mod tests {
             "+ 14.105000 MHz vara-hf 2300 (EMCOMM)  (from Atlas)"
         );
         assert!(a.msg.as_ref().unwrap().1.contains("1 added"));
+        drop(calls);
+        // The form edits the list as it was when it opened, and says so (base), so a change
+        // made meanwhile is refused by the beacon instead of overwritten.
+        key(&mut a, &c, KeyCode::Up);
+        key(&mut a, &c, KeyCode::Up);
+        key(&mut a, &c, KeyCode::Enter);
+        a.cfg_toml = TOML.split("[[node.channel]]").next().unwrap().to_string();
+        for _ in 0..3 {
+            key(&mut a, &c, KeyCode::Down);
+        }
+        typing(&mut a, &c, "EMCOMM");
+        key(&mut a, &c, KeyCode::Enter);
+        let (_, p) = c
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "channels.set")
+            .cloned()
+            .unwrap();
+        assert_eq!(p["base"].as_array().unwrap().len(), 2, "{p}");
+        // At the minimum size the form's refusal is still on screen.
+        key(&mut a, &c, KeyCode::Char('a'));
+        typing(&mut a, &c, "nope");
+        key(&mut a, &c, KeyCode::Enter);
+        let small = render(&a, MIN_W, MIN_H);
+        assert!(small.contains("not saved"), "{small}");
     }
 
     /// At the minimum size each screen's essentials are still on it, keys included.

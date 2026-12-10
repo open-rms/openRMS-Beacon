@@ -677,13 +677,13 @@ fn channels_without_a_running_beacon() {
     let (ok, out) = run(&[
         "add",
         "--modem",
-        "mercury",
+        "vara-hf",
         "--frequency",
         "14.1",
         "--service-code",
-        "public",
+        "mercury",
     ]);
-    assert!(!ok && out.contains("MERCURY"), "{out}");
+    assert!(!ok && out.contains("the mercury modem"), "{out}");
     let (_, out) = run(&["list"]);
     assert!(
         out.contains("  2  145.050000 MHz vara-fm NARROW (PUBLIC)"),

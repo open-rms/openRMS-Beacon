@@ -26,8 +26,8 @@ pub fn variants(modem: &str) -> &'static [&'static str] {
     }
 }
 
-/// "The service code names the modem" (modes.md): these modems are listed under their own code,
-/// and their codes mean those modems.
+/// "The service code names the modem" (modes.md): these codes mean these modems, so no other
+/// modem may use them. (Atlas also publishes these modems under their code whatever was typed.)
 pub const MODEM_CODES: [(&str, &str); 7] = [
     ("mercury", "MERCURY"),
     ("xara", "XARA"),
@@ -37,14 +37,6 @@ pub const MODEM_CODES: [(&str, &str); 7] = [
     ("ion-hf", "IONHF"),
     ("vardefm", "VARDEFM"),
 ];
-
-/// The code a channel is listed under when none is given.
-pub fn default_code(modem: &str) -> &'static str {
-    MODEM_CODES
-        .iter()
-        .find(|(m, _)| *m == modem)
-        .map_or("PUBLIC", |(_, c)| c)
-}
 
 /// `14.110`, `14.110MHz`, `14110kHz`, `14110000`, `14110000Hz` to Hz. A bare number with a dot or
 /// under 1000 is MHz, a bare integer from 100000 is Hz; anything between is ambiguous.
@@ -203,7 +195,7 @@ pub struct Channel {
     pub variant: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_hz: Option<u64>,
-    /// Atlas service code (default PUBLIC, or the modem's own code: see MODEM_CODES).
+    /// Atlas service code (default PUBLIC, as on Atlas).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_code: Option<String>,
     /// The modem's TCP host:port, for detection (default: the modem's usual port on this machine).
@@ -222,9 +214,7 @@ impl Channel {
     }
 
     pub fn code(&self) -> String {
-        self.service_code
-            .clone()
-            .unwrap_or_else(|| default_code(&self.modem).into())
+        self.service_code.clone().unwrap_or_else(|| "PUBLIC".into())
     }
 
     /// The strict check for rows being added, edited or pushed (Atlas's rules plus the Spec's
@@ -271,17 +261,7 @@ impl Channel {
                     "service code {c:?}: 1-16 capital letters or digits"
                 ));
             }
-            let own = MODEM_CODES
-                .iter()
-                .find(|(m, _)| *m == self.modem)
-                .map(|(_, c)| *c);
             let named = MODEM_CODES.iter().find(|(_, mc)| *mc == c).map(|(m, _)| *m);
-            if let Some(own) = own.filter(|o| o != c) {
-                return Err(format!(
-                    "{} channels are listed under {own} (the service code names the modem)",
-                    self.modem
-                ));
-            }
             if let Some(m) = named.filter(|m| *m != self.modem) {
                 return Err(format!(
                     "service code {c} means the {m} modem (the service code names the modem)"
@@ -758,12 +738,8 @@ mod tests {
         );
         assert!(c("vara-hf", None, Some("EMCOMM")).check().is_ok());
         assert!(c("vara-hf", None, Some("emcomm")).check().is_err());
-        assert!(
-            c("mercury", None, Some("PUBLIC"))
-                .check()
-                .unwrap_err()
-                .contains("MERCURY")
-        );
+        // Atlas takes a Mercury channel under PUBLIC (and publishes it under MERCURY).
+        assert!(c("mercury", None, Some("PUBLIC")).check().is_ok());
         assert!(c("mercury", None, Some("MERCURY")).check().is_ok());
         assert!(
             c("vara-hf", None, Some("XARA"))
@@ -771,7 +747,7 @@ mod tests {
                 .unwrap_err()
                 .contains("xara modem")
         );
-        assert_eq!(c("aether-hf", None, None).code(), "AETHER");
+        assert_eq!(c("aether-hf", None, None).code(), "PUBLIC");
         assert_eq!(c("ardop", None, None).code(), "PUBLIC");
         let none = Channel {
             frequency_hz: None,

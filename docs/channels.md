@@ -26,8 +26,8 @@ openrms-beacon channels remove 3
 - `--frequency` takes MHz (`14.105`, `14.105MHz`), kHz (`14105kHz`) or Hz (`14105000`). A bare
   number with a decimal point, or under 1000, is MHz; a bare whole number from 100000 up is Hz.
 - `--modem` and `--variant` are checked against Atlas's lists ([reference](configuration.md#nodechannel-the-gateways-channels));
-  `--service-code` must fit the modem: Mercury, XARA, Data2G, Aether HF, modem73, ION HF and
-  VardeFM channels use their own code, and those codes mean those modems.
+  `--service-code` defaults to `PUBLIC`; the codes `MERCURY`, `XARA`, `DATA2G`, `AETHER`,
+  `MODEM73`, `IONHF` and `VARDEFM` name those modems and can't be used for others.
 - `list` numbers the config's channels; `edit` and `remove` take that number.
 - With the beacon running, the change goes through it: checked, saved atomically (the old file is
   kept as `beacon.toml.bak`) and reloaded at once. Without it, the file is changed directly. If

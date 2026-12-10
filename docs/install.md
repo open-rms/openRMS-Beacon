@@ -61,9 +61,11 @@ With the desktop build, `service install` also starts the tray at desktop login 
 Unpack the zip, put `openrms-beacon.exe` somewhere permanent, create
 `%APPDATA%\openrms-beacon\beacon.toml` from `beacon.example.toml`, and sign in (below). Run it at
 log on with Task Scheduler (VARA and rigctld usually run only while you are logged in) or as a
-service with WinSW: see `packaging/windows/README.md` in the release. The control socket is
-Linux-only for now, so on Windows `status`, `logs`, `reload` and the TUI can't reach a running
-beacon yet; `channels` commands change the file directly (restart the beacon to use them).
+service with WinSW: see `packaging/windows/README.md` in the release archive. The control
+socket is Linux-only for now, so on Windows `status`, `logs`, `reload`, the terminal view, the
+tray and the window can't reach a running beacon yet (they show it as not running);
+`channels` commands change the file directly (restart the beacon to use them), and `channels
+pull`/`push` and `status down|ok` work directly with the key.
 
 ## The key
 

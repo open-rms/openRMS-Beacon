@@ -456,6 +456,12 @@ impl Beacon {
     /// sync_every_h. A failed fetch keeps the last good list; a refusal stops until reload.
     fn sync(&mut self, now: Instant) {
         let mode = self.cfg.beacon.sync_channels;
+        if mode != Sync::Pull {
+            // Left pull mode (reload keeps node state): the config's list is the list again.
+            for st in &mut self.nodes {
+                st.atlas_channels = None;
+            }
+        }
         if mode == Sync::Off {
             return;
         }

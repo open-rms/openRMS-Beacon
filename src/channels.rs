@@ -145,7 +145,8 @@ fn atlas_input(a: &Value) -> Value {
         "notes",
         "compatSupportedModes",
     ] {
-        if !a[k].is_null() {
+        // Atlas takes null as unset, and would refuse an empty gridsquare (not a locator).
+        if !a[k].is_null() && !(k == "gridsquare" && a[k] == "") {
             o[k] = a[k].clone();
         }
     }
@@ -166,15 +167,18 @@ pub fn plan_push(
                 .into(),
         );
     }
-    for c in local.iter().filter(|c| c.frequency_hz.is_some()) {
-        c.check().map_err(|e| format!("{}: {e}", describe(c)))?;
-    }
     let (mut body, mut diff, mut changed) = (Vec::new(), Vec::new(), false);
     for a in atlas {
         let mut row = atlas_input(a);
-        let Some(ac) = from_atlas(a) else { continue };
+        // A row we can't read would be left out of the PUT, and Atlas deletes what's left out.
+        let Some(ac) = from_atlas(a) else {
+            return Err(format!(
+                "Atlas sent a channel this version can't read ({a}); not pushing"
+            ));
+        };
         match local.iter().find(|c| same_key(c, &ac.key())) {
             Some(c) if c.service_code.is_some() && c.code() != ac.code() => {
+                c.check().map_err(|e| format!("{}: {e}", describe(c)))?;
                 diff.push(format!("~ {}  (was under {})", describe(c), ac.code()));
                 row["serviceCode"] = json!(c.code());
                 // Atlas drops an extra code equal to the main one; keep the list honest.
@@ -200,6 +204,8 @@ pub fn plan_push(
         if c.frequency_hz.is_none() {
             diff.push(format!("skip {}  (no frequency: local only)", describe(c)));
         } else if !atlas_keys.contains(&c.key()) {
+            // Only rows the push adds or changes are checked: Atlas's own rows go back as they are.
+            c.check().map_err(|e| format!("{}: {e}", describe(c)))?;
             diff.push(format!("+ {}", describe(c)));
             let mut row =
                 json!({"frequencyHz": c.frequency_hz, "modem": c.modem, "serviceCode": c.code()});
@@ -377,6 +383,31 @@ mod tests {
     }
 
     #[test]
+    fn push_round_trips_what_atlas_sends() {
+        let mut a = atlas(7_101_500, "mercury", None, "PUBLIC");
+        a["gridsquare"] = json!("");
+        a["compatSupportedModes"] = json!(null);
+        // A Mercury row Atlas holds under PUBLIC goes back as it is (not checked, not changed).
+        let (body, plan) = plan_push(
+            &[ch(14_000_000, "vara-hf", None, None)],
+            &[a.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(plan.changed);
+        assert_eq!(body[0]["serviceCode"], "PUBLIC");
+        assert!(
+            body[0].get("gridsquare").is_none() && body[0].get("compatSupportedModes").is_none()
+        );
+        let weird = json!({"id": "x", "frequencyKhz": 7101.5, "modem": "vara-hf"});
+        assert!(
+            plan_push(&[], &[a, weird], false)
+                .unwrap_err()
+                .contains("can't read")
+        );
+    }
+
+    #[test]
     fn push_refusals() {
         let a = vec![atlas(7_101_500, "vara-hf", None, "PUBLIC")];
         assert!(plan_push(&[], &a, true).unwrap_err().contains("Winlink"));
@@ -385,7 +416,7 @@ mod tests {
                 .unwrap_err()
                 .contains("no channels")
         );
-        let bad = ch(7_000_000, "mercury", Some("500"), Some("PUBLIC"));
+        let bad = ch(7_000_000, "vara-hf", Some("500"), Some("MERCURY"));
         assert!(
             plan_push(&[bad], &a, false)
                 .unwrap_err()

@@ -214,12 +214,12 @@ impl Gui {
             self.app.form_open(Some(i));
         }
         if delete.is_some() {
-            self.app.chan_delete = delete;
+            self.app.delete_ask(delete);
         }
         if let Some(i) = self.app.chan_delete {
             let what = self
                 .app
-                .config_channels()
+                .chan_base
                 .get(i)
                 .map(crate::channels::describe)
                 .unwrap_or_default();

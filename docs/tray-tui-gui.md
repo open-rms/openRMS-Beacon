@@ -2,7 +2,7 @@
 
 All three are clients of the running beacon's control socket: they show what `status` shows
 and change what `config set`, `channels` and `status down` change. None of them ever reads the
-API key.
+API key. The control socket is Linux-only for now: on Windows they can't reach the beacon yet.
 
 ## Terminal view: `openrms-beacon tui`
 

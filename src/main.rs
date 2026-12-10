@@ -309,7 +309,7 @@ struct ChanArgs {
     /// Dial frequency: 14.110 (MHz), 14110kHz, or 14110000 (Hz)
     #[arg(long)]
     frequency: Option<String>,
-    /// Service code (default PUBLIC; Mercury, XARA, ... use their own)
+    /// Service code (default PUBLIC); MERCURY, XARA, ... only for those modems
     #[arg(long)]
     service_code: Option<String>,
     /// The modem's local TCP host:port, for detection (never sent to Atlas)

@@ -42,5 +42,5 @@ id = ""                     # empty: looked up by callsign (GET /api/v1/me/gatew
   modem = "vara-hf"
   variant = "2300"            # optional; from Atlas's list for the modem
   frequency_hz = 7101500
-  # service_code = "PUBLIC"   # default PUBLIC (Mercury, XARA, ... use their own code)
+  # service_code = "PUBLIC"   # default; MERCURY, XARA, ... only for those modems
   # host = "127.0.0.1:8300"  # where detection looks (default: the modem's usual local port)
