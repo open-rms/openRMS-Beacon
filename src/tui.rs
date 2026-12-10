@@ -1580,7 +1580,16 @@ mod tests {
         key(&mut a, &c, KeyCode::Char('p'));
         snapshot("channels_preview", &a);
         let (a, _) = app(false);
-        snapshot("daemon_down", &a);
+        if cfg!(windows) {
+            // The hint names this OS's paths and service tool; the snapshot is the Linux one.
+            let got = render(&a, 100, 30);
+            assert!(
+                got.contains("service start") && !got.contains("systemctl"),
+                "{got}"
+            );
+        } else {
+            snapshot("daemon_down", &a);
+        }
     }
 
     #[test]
