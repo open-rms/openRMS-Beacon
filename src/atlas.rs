@@ -286,6 +286,21 @@ impl Limiter {
         self.due_for_change
     }
 
+    /// For the snapshot: attempts this hour against the cap, the error streak, and (as UTC times)
+    /// when the next periodic beat is due and any 429 hold.
+    pub fn summary(&self, now: Instant) -> Value {
+        let at =
+            |t: Instant| crate::utc(crate::unix_now() + t.saturating_duration_since(now).as_secs());
+        let wait = (self.every * 2u32.pow(self.failures)).min(MAX_BACKOFF.max(self.every));
+        serde_json::json!({
+            "sentLastHour": self.sent.iter().filter(|(t, _)| now.duration_since(*t) < HOUR).count(),
+            "hourlyCap": HOURLY_CAP,
+            "failures": self.failures,
+            "nextBeat": self.last.map(|l| at(l + wait)),
+            "holdUntil": self.not_before.filter(|t| *t > now).map(at),
+        })
+    }
+
     pub fn record(&mut self, now: Instant, outcome: Outcome) {
         self.sent.push_back((now, self.due_for_change));
         self.due_for_change = false;

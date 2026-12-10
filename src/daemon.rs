@@ -227,6 +227,7 @@ impl Beacon {
 
     /// The `status` answer. Names where the key comes from, never the key.
     pub fn status(&self) -> Value {
+        let now = Instant::now();
         let c = keys::claims(self.client.key());
         let freq = self
             .freq
@@ -248,9 +249,16 @@ impl Beacon {
             },
             "rig": {"frequencyHz": freq, "error": self.rig_error},
             "detect": {"enabled": self.cfg.detect.enabled, "lines": self.detect_lines},
-            "nodes": self.cfg.node.iter().zip(&self.nodes).map(|(n, s)| json!({
-                "callsign": n.callsign, "id": s.id, "lastHeartbeat": s.last, "declaredActive": s.declared_active,
-            })).collect::<Vec<_>>(),
+            "nodes": self.cfg.node.iter().zip(&self.nodes).map(|(n, s)| {
+                let near = nearest_channel(n, freq);
+                json!({
+                    "callsign": n.callsign, "id": s.id, "lastHeartbeat": s.last, "declaredActive": s.declared_active,
+                    "limiter": s.limiter.summary(now),
+                    "channels": n.channel.iter().enumerate().map(|(i, c)| json!({
+                        "modem": c.modem, "frequencyHz": c.frequency_hz, "host": c.host, "current": near == Some(i),
+                    })).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>(),
         })
     }
 
@@ -432,18 +440,23 @@ pub fn heartbeat_body(
     Value::Object(m)
 }
 
+/// The index of the channel nearest the dial, within tolerance.
+fn nearest_channel(node: &Node, freq: Option<u64>) -> Option<usize> {
+    let f = freq?;
+    node.channel
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((c.frequency_hz?.abs_diff(f), i)))
+        .filter(|(d, _)| *d <= CHANNEL_TOLERANCE_HZ)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, i)| i)
+}
+
 /// The modem of the channel nearest the dial (within tolerance); without a match, the modem
 /// only if every channel shares it, so the modem can't give away which channel is in use.
 fn current_modem(node: &Node, freq: Option<u64>) -> Option<&str> {
-    let near = freq.and_then(|f| {
-        node.channel
-            .iter()
-            .filter_map(|c| Some((c.frequency_hz?.abs_diff(f), c)))
-            .filter(|(d, _)| *d <= CHANNEL_TOLERANCE_HZ)
-            .min_by_key(|(d, _)| *d)
-    });
-    if let Some((_, c)) = near {
-        return Some(&c.modem);
+    if let Some(i) = nearest_channel(node, freq) {
+        return Some(&node.channel[i].modem);
     }
     let first = node.channel.first()?;
     node.channel
