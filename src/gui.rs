@@ -145,7 +145,7 @@ impl Gui {
     }
 
     fn header(&self, ui: &mut egui::Ui) {
-        let (lvl, why) = crate::tray::level(self.app.snap.as_ref(), self.app.now);
+        let (lvl, why) = crate::tray::level(self.app.snap.as_ref(), None, self.app.now);
         let tone = match lvl {
             crate::tray::Level::Ok => Tone::Good,
             crate::tray::Level::Warning => Tone::Warn,

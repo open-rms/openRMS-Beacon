@@ -32,9 +32,19 @@ impl Level {
 }
 
 /// The overall state of a `status` snapshot (None: no beacon answered), with the reasons in
-/// words, so nothing depends on colour alone.
-pub fn level(snap: Option<&Value>, now: u64) -> (Level, Vec<String>) {
+/// words, so nothing depends on colour alone. `active`: what systemd says about the service.
+pub fn level(snap: Option<&Value>, active: Option<bool>, now: u64) -> (Level, Vec<String>) {
     let Some(s) = snap else {
+        if active == Some(true) {
+            return (
+                Level::Warning,
+                vec![
+                    "the service runs, but its control socket didn't answer: join the \
+                     openrms-beacon group and log in again"
+                        .into(),
+                ],
+            );
+        }
         return (Level::Stopped, vec!["the beacon is not running".into()]);
     };
     let (mut err, mut warn) = (Vec::new(), Vec::new());
@@ -241,7 +251,7 @@ fn login_get() -> bool {
     }
     #[cfg(windows)]
     {
-        Command::new("reg")
+        no_window(&mut Command::new("reg"))
             .args(["query", RUN_KEY, "/v", RUN_VALUE])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -270,7 +280,7 @@ fn login_set(want: bool) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let cmd = format!("\"{}\" tray", bin.display());
+        let cmd = format!("\"{}\" tray --autostart", bin.display());
         let args: Vec<&str> = if want {
             vec![
                 "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmd, "/f",
@@ -278,7 +288,7 @@ fn login_set(want: bool) -> std::io::Result<()> {
         } else {
             vec!["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]
         };
-        let st = Command::new("reg")
+        let st = no_window(&mut Command::new("reg"))
             .args(args)
             .stdout(Stdio::null())
             .status()?;
@@ -297,6 +307,16 @@ fn login_set(want: bool) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------ the machine
 
+/// Windows: start a child without a console window of its own.
+fn no_window(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
 /// Open a file or address with the desktop's handler.
 pub fn open_path(p: &str) {
     let r = if cfg!(windows) {
@@ -314,7 +334,7 @@ fn writable(p: &Path) -> bool {
     std::fs::OpenOptions::new().write(true).open(p).is_ok()
 }
 
-fn probe_host(snap: Option<&Value>, cli: Option<&PathBuf>) -> Host {
+fn probe_host(snap: Option<&Value>, cli: Option<&PathBuf>, login: bool) -> Host {
     let config = snap
         .and_then(|s| s["config"].as_str().map(PathBuf::from))
         .or_else(|| crate::config::find(cli.cloned()).ok())
@@ -331,7 +351,7 @@ fn probe_host(snap: Option<&Value>, cli: Option<&PathBuf>) -> Host {
         installed,
         active,
         enabled,
-        login: login_get(),
+        login,
         config,
     }
 }
@@ -371,6 +391,7 @@ impl GuiChild {
         if let Some(c) = cli {
             cmd.arg("--config").arg(c);
         }
+        no_window(&mut cmd);
         match cmd.arg("gui").stdin(Stdio::piped()).spawn() {
             Ok(c) => self.0 = Some(c),
             Err(e) => eprintln!("can't start the window: {e}"),
@@ -396,6 +417,7 @@ struct Tray {
     host: Host,
     shown: Option<(Level, String)>,
     last: Option<Instant>,
+    login: Option<bool>,
 }
 
 fn icon(lvl: Level) -> Option<Icon> {
@@ -434,6 +456,7 @@ impl Tray {
             host: Host::default(),
             shown: None,
             last: None,
+            login: None,
         })
     }
 
@@ -457,6 +480,7 @@ impl Tray {
                     if let Err(e) = login_set(!self.host.login) {
                         eprintln!("start tray at login: {e}");
                     }
+                    self.login = None; // ask again (Windows: one `reg query`, not every poll)
                 }
                 "exit" => return false,
                 _ => {}
@@ -468,8 +492,9 @@ impl Tray {
         }
         self.last = Some(Instant::now());
         let snap = crate::ipc::request("status", Value::Null).ok();
-        let (lvl, why) = level(snap.as_ref(), crate::unix_now());
-        self.host = probe_host(snap.as_ref(), self.cli.as_ref());
+        let login = *self.login.get_or_insert_with(login_get);
+        self.host = probe_host(snap.as_ref(), self.cli.as_ref(), login);
+        let (lvl, why) = level(snap.as_ref(), self.host.active, crate::unix_now());
         for it in menu(&self.host, lvl) {
             match self
                 .entries
@@ -524,18 +549,58 @@ pub fn watcher_present() -> bool {
     .is_some_and(|(b,)| b)
 }
 
-pub fn run(cli: Option<PathBuf>) -> anyhow::Result<()> {
+/// `autostart`: started at login (the autostart entry passes --autostart). Then a desktop
+/// without a tray gets nothing at all, rather than a window at every login.
+pub fn run(cli: Option<PathBuf>, autostart: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if !watcher_present() {
-            eprintln!(
-                "no system tray here (no StatusNotifier watcher); opening the window instead. \
-                 On GNOME, install the \"AppIndicator and KStatusNotifierItem Support\" extension."
-            );
-            return crate::gui::run(cli);
+        // At login the panel may register its watcher a little after we start.
+        let t0 = Instant::now();
+        while !watcher_present() {
+            if !autostart || t0.elapsed() > Duration::from_secs(15) {
+                eprintln!(
+                    "no system tray here (no StatusNotifier watcher). On GNOME, install the \
+                     \"AppIndicator and KStatusNotifierItem Support\" extension.{}",
+                    if autostart {
+                        ""
+                    } else {
+                        " Opening the window instead."
+                    }
+                );
+                return if autostart {
+                    Ok(())
+                } else {
+                    crate::gui::run(cli)
+                };
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
         gtk::init()?;
-        let tray = std::rc::Rc::new(std::cell::RefCell::new(Tray::new(cli)?));
+        // libappindicator-sys panics when it can't load the library: catch that, quietly.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let made = std::panic::catch_unwind(|| Tray::new(cli.clone()));
+        std::panic::set_hook(hook);
+        let tray = match made {
+            Ok(t) => t?,
+            Err(_) => {
+                eprintln!(
+                    "the tray icon needs libayatana-appindicator3 (Debian/Ubuntu: apt install \
+                     libayatana-appindicator3-1; Arch: pacman -S libayatana-appindicator).{}",
+                    if autostart {
+                        ""
+                    } else {
+                        " Opening the window instead."
+                    }
+                );
+                return if autostart {
+                    Ok(())
+                } else {
+                    crate::gui::run(cli)
+                };
+            }
+        };
+        let tray = std::rc::Rc::new(std::cell::RefCell::new(tray));
         gtk::glib::timeout_add_local(Duration::from_millis(100), move || {
             if tray.borrow_mut().tick() {
                 gtk::glib::ControlFlow::Continue
@@ -552,6 +617,9 @@ pub fn run(cli: Option<PathBuf>) -> anyhow::Result<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
+        let _ = autostart;
+        // A console program: started from the Run key it gets a console window; drop it.
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
         let mut tray = Tray::new(cli)?;
         loop {
             // The tray icon's window lives on this thread: pump its messages.
@@ -570,7 +638,7 @@ pub fn run(cli: Option<PathBuf>) -> anyhow::Result<()> {
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = cli;
+        let _ = (cli, autostart);
         anyhow::bail!("the tray runs on Linux and Windows")
     }
 }
@@ -594,28 +662,32 @@ mod tests {
 
     #[test]
     fn levels_with_reasons() {
-        assert_eq!(level(None, now()).0, Level::Stopped);
+        assert_eq!(level(None, None, now()).0, Level::Stopped);
+        assert_eq!(level(None, Some(false), now()).0, Level::Stopped);
+        let (l, why) = level(None, Some(true), now());
+        assert_eq!(l, Level::Warning);
+        assert!(why[0].contains("join the openrms-beacon group"), "{why:?}");
         assert_eq!(
-            level(Some(&snap()), now()),
+            level(Some(&snap()), Some(true), now()),
             (Level::Ok, vec!["heartbeats ok".into()])
         );
         let mut s = snap();
         s["nodes"][0]["lastHeartbeat"]["warnings"] = json!(["frequency_unlisted"]);
         s["nodes"][0]["declaredActive"] = json!(true);
         s["rig"]["error"] = json!("connection refused");
-        let (l, why) = level(Some(&s), now());
+        let (l, why) = level(Some(&s), None, now());
         assert_eq!(l, Level::Warning);
         assert_eq!(why.len(), 3, "{why:?}");
         assert!(why.iter().any(|w| w.contains("not a listed channel")));
         assert!(why.iter().any(|w| w.contains("marked down")));
         s["nodes"][0]["lastHeartbeat"]["ok"] = json!(false);
         s["nodes"][0]["lastHeartbeat"]["error"] = json!("timeout");
-        let (l, why) = level(Some(&s), now());
+        let (l, why) = level(Some(&s), None, now());
         assert_eq!(l, Level::Error);
         assert!(why[0].contains("heartbeat failed: timeout"), "errors first");
         let mut s = snap();
         s["key"]["expires"] = json!("2026-12-01T00:00:00Z");
-        assert_eq!(level(Some(&s), now()).0, Level::Error);
+        assert_eq!(level(Some(&s), None, now()).0, Level::Error);
         let tip = tooltip(Level::Warning, &["a".repeat(200)]);
         assert!(tip.starts_with("openRMS Beacon: Warning\n") && tip.chars().count() <= 120);
     }

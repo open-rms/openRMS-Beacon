@@ -124,7 +124,12 @@ Declare state, Config. Works over SSH. When stdout is not a terminal it prints `
     Tui,
     /// The tray icon: status at a glance, the window, the config and the service (desktop)
     #[cfg(feature = "gui")]
-    Tray,
+    Tray {
+        /// Started at desktop login: without a system tray, exit quietly instead of opening
+        /// the window
+        #[arg(long)]
+        autostart: bool,
+    },
     /// The window: status, channels, log, declare state, config, sign in (desktop)
     #[cfg(feature = "gui")]
     Gui,
@@ -271,7 +276,7 @@ fn main() {
             }
         }
         #[cfg(feature = "gui")]
-        Cmd::Tray => tray::run(cli.config),
+        Cmd::Tray { autostart } => tray::run(cli.config, autostart),
         #[cfg(feature = "gui")]
         Cmd::Gui => gui::run(cli.config),
         Cmd::Logs { lines } => {

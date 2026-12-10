@@ -25,7 +25,7 @@ pub fn autostart_entry(bin: &Path, hidden: bool) -> String {
     }
     format!(
         "[Desktop Entry]\nType=Application\nName=openRMS Beacon tray\n\
-         Comment=openRMS Beacon status in the system tray\nExec=\"{q}\" tray\n\
+         Comment=openRMS Beacon status in the system tray\nExec=\"{q}\" tray --autostart\n\
          Icon=network-wireless\nTerminal=false\nCategories=Network;HamRadio;\n\
          X-GNOME-Autostart-enabled={}\n{}",
         !hidden,
@@ -1051,12 +1051,12 @@ mod tests {
     fn autostart_entry_text() {
         let e = autostart_entry(Path::new("/usr/local/bin/openrms-beacon"), false);
         assert!(e.starts_with("[Desktop Entry]\nType=Application\n"));
-        assert!(e.contains("\nExec=\"/usr/local/bin/openrms-beacon\" tray\n"));
+        assert!(e.contains("\nExec=\"/usr/local/bin/openrms-beacon\" tray --autostart\n"));
         assert!(e.contains("X-GNOME-Autostart-enabled=true\n"));
         assert!(!e.contains("Hidden"));
         let h = autostart_entry(Path::new("/opt/my \"odd\" $dir/openrms-beacon"), true);
         assert!(
-            h.contains("Exec=\"/opt/my \\\"odd\\\" \\$dir/openrms-beacon\" tray"),
+            h.contains("Exec=\"/opt/my \\\"odd\\\" \\$dir/openrms-beacon\" tray --autostart"),
             "{h}"
         );
         assert!(h.ends_with("Hidden=true\n"));

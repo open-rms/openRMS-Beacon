@@ -104,15 +104,17 @@ With the desktop build, `service install` also starts the tray at desktop login 
 (`/etc/xdg/autostart/openrms-beacon-tray.desktop`, or `~/.config/autostart/` with `--user`);
 `--no-gui-autostart` skips that. The tray's colour **and shape** show the state (green circle:
 ok; amber triangle: a warning such as a rigctld error, `frequency_unlisted` or a declared
-state; red crossed circle: an error such as failed heartbeats; grey ring: not running), and its
-tooltip says why. Its menu: Open GUI, Open config, Start/Stop/Restart service, Start on boot,
+state; red crossed circle: an error such as failed heartbeats; grey ring: not running). The
+first menu entry says the state in words; on Windows the tooltip also says why (Linux tray
+icons have no tooltip; the window's header line does). Its menu: Open GUI, Open config, Start/Stop/Restart service, Start on boot,
 Start tray at login, Exit tray (exits only the tray; the beacon keeps running). The window has
 the TUI's screens plus Sign in (runs `login` and shows the address and code). Both only talk to
 the beacon's control socket; neither ever reads the key.
 
 Linux trays need a StatusNotifier host (KDE, most panels such as waybar; on **GNOME** install the
 "AppIndicator and KStatusNotifierItem Support" extension). Without one, `tray` opens the window
-instead. Build it yourself with `cargo build --release --locked --features gui` (Debian:
+instead, except at login (the autostart entry runs `tray --autostart`, which waits up to 15 s
+for the panel and then exits quietly). Build it yourself with `cargo build --release --locked --features gui` (Debian:
 `apt install pkg-config libgtk-3-dev`).
 
 ## Key

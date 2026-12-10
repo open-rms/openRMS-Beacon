@@ -186,7 +186,12 @@ declare, config set/save), so both say the same things.
   messages. Service verbs go through `service::control` on a thread (polkit may prompt; the
   rule allows start/stop/restart for the group, enable/disable may ask for a password). No
   StatusNotifierWatcher on the session bus (checked over gio): print the GNOME hint and run the
-  window instead (close = exit).
+  window instead (close = exit); started at login (`tray --autostart`) it waits up to 15 s for the
+  panel, then exits quietly so GNOME without the extension gets no window at every login. A
+  missing libayatana-appindicator (libappindicator-sys panics on load) is caught the same way.
+  Linux tray icons have no tooltip (AppIndicator), so the first menu label carries the state in
+  words ("Open GUI (beacon: Warning)"); a socket that won't answer while systemd says the unit is
+  active reads as "join the openrms-beacon group".
 - `src/gui.rs`: egui window as a child of the tray (one at a time; the tray writes `focus` to
   its stdin). Sign in runs `login --no-browser` as a child and shows its output.
 - `service install` writes the tray's autostart entry only in gui builds, unless

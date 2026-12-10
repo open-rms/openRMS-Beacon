@@ -38,4 +38,4 @@ libc = "0.2" # already in the tree via ring/getrandom; local time for --until da
 gtk = { version = "=0.18.2", optional = true } # tray-icon's own GTK; the tray runs its main loop
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true } # tray-icon's own; the tray's message pump
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"], optional = true } # tray-icon's own; the tray's message pump
