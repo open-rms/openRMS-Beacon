@@ -94,8 +94,8 @@ leaves Atlas's alone); channels only in the config are added to Atlas; channels 
 sent back unchanged, with all their details (notes, antenna, hours and so on). Push never
 deletes or blanks anything on Atlas: to delete a channel there, use the website. Neither side
 ever deletes automatically; deleting is something you do, on the side you mean. If Atlas's list
-changes between the preview and the apply, the apply is refused and you are shown the new
-difference.
+changes between a preview and its apply in the terminal view or the window, the apply is
+refused: preview again.
 
 ### Claimed Winlink listings
 
