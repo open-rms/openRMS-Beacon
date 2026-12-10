@@ -429,11 +429,12 @@ pub fn plan_uninstall(o: &Opts, l: &Layout, p: &Probe) -> Vec<Step> {
         }
         if p.on_path {
             // install.ps1 added it; take it off the machine PATH again.
+            // Unexpanded (it holds %SystemRoot%...) and written back as REG_EXPAND_SZ.
             let script = format!(
-                "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'; \
-                 $p=(Get-ItemProperty -LiteralPath $k).Path -split ';' | Where-Object {{ $_ -and $_.TrimEnd('\\') -ne '{}' }}; \
-                 Set-ItemProperty -LiteralPath $k -Name Path -Value ($p -join ';')",
-                l.bin_dir.display()
+                "$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',$true); \
+                 $p=$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -split ';' | Where-Object {{ $_ -and $_.TrimEnd('\\') -ne '{}' }}; \
+                 $k.SetValue('Path',($p -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString)",
+                l.bin_dir.display().to_string().replace('\'', "''")
             );
             steps.push(Step::Run(argv(&[
                 "powershell",

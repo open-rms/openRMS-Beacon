@@ -62,6 +62,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck install.sh
+      - name: PSScriptAnalyzer (install.ps1 and the CI scripts)
+        shell: pwsh
+        continue-on-error: true  # new; reported, not blocking yet
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $r = "install.ps1", ".github/scripts/windows-service.ps1" | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Warning, Error }
+          $r | Format-Table -AutoSize | Out-String -Width 200
+          if ($r) { exit 1 }
+
+  # The real Windows service on a runner (an administrator): install.ps1, control, uninstall.
+  # Non-blocking while it settles; read its output either way.
+  windows-service:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - shell: pwsh
+        run: ./.github/scripts/windows-service.ps1 -Exe "$PWD\target\debug\openrms-beacon.exe"
 
   # Sysops often build with their distro's rustc (Debian 13: 1.85.1). Cargo.lock must resolve to
   # crates that build there; this job keeps it that way.
