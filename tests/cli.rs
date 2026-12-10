@@ -711,6 +711,11 @@ fn channels_without_a_running_beacon() {
             .iter()
             .all(|r| r.method == "GET")
     );
+    let (ok, out) = run(&["add", "--modem", "ardop", "--frequency", "7.05"]);
+    assert!(
+        ok && out.contains("variant 2000 (Atlas's default for ardop"),
+        "{out}"
+    );
     let (ok, out) = run(&["remove", "9"]);
     assert!(!ok && out.contains("no channel 9"), "{out}");
     let (ok, out) = run(&["remove", "2"]);

@@ -28,6 +28,8 @@ openrms-beacon channels remove 3
 - `--modem` and `--variant` are checked against Atlas's lists ([reference](configuration.md#nodechannel-the-gateways-channels));
   `--service-code` defaults to `PUBLIC`; the codes `MERCURY`, `XARA`, `DATA2G`, `AETHER`,
   `MODEM73`, `IONHF` and `VARDEFM` name those modems and can't be used for others.
+- Without `--variant`, `add` uses Atlas's default for the modem (2300 for VARA HF, NARROW for
+  VARA FM; see the [reference](configuration.md#nodechannel-the-gateways-channels)) and says so.
 - `list` numbers the config's channels; `edit` and `remove` take that number.
 - With the beacon running, the change goes through it: checked, saved atomically (the old file is
   kept as `beacon.toml.bak`) and reloaded at once. Without it, the file is changed directly. If
@@ -59,7 +61,8 @@ read:
 | | |
 |---|---|
 | `+` | added (to the config on pull, to Atlas on push) |
-| `~` | the service code changes |
+| `~` | the service code changes, or (pull) a config row without a variant takes Atlas's |
+| `?` | a config row without a variant that could be several Atlas channels: set its variant |
 | `=` | already the same on both sides |
 | `local` | in the config, not on Atlas: kept (pull) |
 | `atlas` | on Atlas, not in the config: kept on Atlas (push) |
@@ -85,7 +88,11 @@ after 10 minutes.
 
 ### The conflict rule
 
-The two sides are matched by frequency, modem and variant. **Pull**: for a channel both sides
+The two sides are matched by frequency, modem and variant. A config row without a variant (as
+older configs have) matches the Atlas channel on the same frequency and modem when Atlas has
+exactly one; pull then writes Atlas's variant into the row, so a second pull changes nothing. If
+Atlas has several there, the row is shown as ambiguous (`?`), push is refused until you set its
+variant, and nothing is guessed. **Pull**: for a channel both sides
 have, Atlas wins (its service code replaces the config's; your local `host` is kept); channels
 only on Atlas are added to the config; channels only in the config are kept and shown as `local`.
 Pull never removes a config row, and always shows what it changes. **Push**: for a channel both

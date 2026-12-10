@@ -26,6 +26,20 @@ pub fn variants(modem: &str) -> &'static [&'static str] {
     }
 }
 
+/// Atlas's default variant per modem (openRMS-Atlas modes.ts `defaultVariant`; the Spec names
+/// none). `channels add` and the add forms use it when no variant is given.
+pub fn default_variant(modem: &str) -> Option<&'static str> {
+    Some(match modem {
+        "packet" => "1200",
+        "pactor" => "1,2,3,4",
+        "ardop" => "2000",
+        "vara-hf" | "mercury" | "xara" | "aether-hf" => "2300",
+        "vara-fm" | "vardefm" => "NARROW",
+        "data2g" | "modem73" => "2400",
+        _ => return None,
+    })
+}
+
 /// "The service code names the modem" (modes.md): these codes mean these modems, so no other
 /// modem may use them. (Atlas also publishes these modems under their code whatever was typed.)
 pub const MODEM_CODES: [(&str, &str); 7] = [

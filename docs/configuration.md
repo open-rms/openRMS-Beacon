@@ -78,7 +78,7 @@ Atlas. See [Channels and sync](channels.md) for what they are used for.
 | Key | Default | Meaning |
 |---|---|---|
 | `node.channel.modem` | (required) | Atlas modem id: `packet`, `robust-packet`, `pactor`, `ardop`, `vara-hf`, `vara-fm`, `mercury`, `xara`, `data2g`, `aether-hf`, `whale`, `vardefm`, `modem73`, `ion-hf`, `freedata`, `other`. |
-| `node.channel.variant` | none | The modem's variant, from Atlas's list for that modem (table below). Modems without a list take any text up to 32 characters. |
+| `node.channel.variant` | none | The modem's variant, from Atlas's list for that modem (table below). Modems without a list take any text up to 32 characters. `channels add` and the add forms fill in Atlas's default when you leave it out. A row without one still matches its Atlas channel when Atlas has exactly one on that frequency and modem (see [Channels](channels.md#the-conflict-rule)). |
 | `node.channel.frequency_hz` | none | Dial frequency in Hz, 100 kHz to 1.3 GHz. A channel without one only names the modem: it is never matched by frequency and never pushed to Atlas. |
 | `node.channel.service_code` | `PUBLIC` | Atlas service code: 1 to 16 capital letters or digits. The service code names the modem: `MERCURY`, `XARA`, `DATA2G`, `AETHER`, `MODEM73`, `IONHF` and `VARDEFM` mean those modems and can't be used for others. (Atlas publishes Mercury, XARA and Data2G channels under their own code even if you choose `PUBLIC`.) |
 | `node.channel.host` | the modem's usual port | Where detection looks for the modem, `host:port` on this machine. Stays local: never sent to Atlas. |
@@ -97,6 +97,10 @@ Variants Atlas accepts:
 | aether-hf | 500, 2300 |
 | modem73 | 2400 |
 | others | any text |
+
+Defaults used when adding a channel without a variant (Atlas's): packet 1200, pactor 1,2,3,4,
+ardop 2000, vara-hf / mercury / xara / aether-hf 2300, vara-fm / vardefm NARROW, data2g /
+modem73 2400.
 
 Values the beacon wrote before it knew these rules still load; `channels add`/`edit`, the
 editors and `channels push` check new and changed rows strictly.

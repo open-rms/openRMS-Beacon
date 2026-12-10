@@ -1212,3 +1212,39 @@ fn sync_pull_feeds_matching_and_survives_a_failed_fetch() {
         .collect();
     assert_eq!(o, ["local", "local"]);
 }
+
+/// The bug seen against the live test listing: config rows without `variant`, Atlas rows with
+/// one. Pull converges (a second pull changes nothing) and push never adds copies.
+#[cfg(unix)]
+#[test]
+fn variantless_config_converges_with_atlas() {
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    atlas.gateways.lock().unwrap()["gateways"][0]["channels"][0]["variant"] = json!("2300");
+    let d = Daemon::start("variantless", &atlas, &rig);
+    let pre = d.ok("channels.push", json!({}));
+    assert!(
+        !pre["diff"].to_string().contains("\"+ "),
+        "push would add a copy: {pre}"
+    );
+    let p = d.ok("channels.pull", json!({"apply": true}));
+    assert!(
+        p["diff"][0]
+            .as_str()
+            .unwrap()
+            .contains("variant from Atlas"),
+        "{p}"
+    );
+    let cfg = Config::parse(&std::fs::read_to_string(d.dir.join("beacon.toml")).unwrap()).unwrap();
+    assert_eq!(cfg.node[0].channel.len(), 2, "{:?}", cfg.node[0].channel);
+    assert_eq!(cfg.node[0].channel[0].variant.as_deref(), Some("2300"));
+    assert_eq!(d.ok("channels.pull", json!({}))["changed"], false);
+    assert_eq!(
+        d.ok("channels.push", json!({"apply": true}))["changed"],
+        false
+    );
+    assert!(channel_puts(&atlas).is_empty());
+    std::fs::remove_dir_all(&d.dir).unwrap();
+}

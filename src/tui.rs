@@ -143,7 +143,7 @@ pub struct ChanForm {
 pub const FORM_LABELS: [&str; 5] = ["modem", "variant", "frequency", "service code", "host"];
 pub const FORM_HINTS: [&str; 5] = [
     "vara-hf, vara-fm, ardop, packet, pactor, mercury, ...",
-    "e.g. 2300 (VARA HF), NARROW/WIDE (VARA FM); may be empty",
+    "e.g. 2300 (VARA HF), NARROW (VARA FM); empty: Atlas's default",
     "14.110 (MHz), 14110kHz or 14110000 (Hz)",
     "empty: PUBLIC; MERCURY, XARA... only for those modems",
     "the modem's local host:port, for detection; may be empty",
@@ -400,13 +400,6 @@ impl App {
             .first()
             .and_then(|n| n["channels"].as_array().cloned())
             .unwrap_or_default();
-        let key = |c: &Value| {
-            (
-                c["frequencyHz"].as_u64(),
-                text(&c["modem"]),
-                c["variant"].as_str().unwrap_or("").to_string(),
-            )
-        };
         let sync = self
             .snap
             .as_ref()
@@ -425,17 +418,21 @@ impl App {
                     origin.into(),
                 ]
             };
-        let mut rows: Vec<ChanRow> = self
-            .config_channels()
+        let config = self.config_channels();
+        // Matched as sync matches them (a row without a variant finds its one Atlas row).
+        let snap_ch: Vec<crate::config::Channel> = snap
+            .iter()
+            .map(|x| crate::channels::from_atlas(x).unwrap_or_default())
+            .collect();
+        let pairs = crate::channels::pair(&config, &snap_ch);
+        let mut rows: Vec<ChanRow> = config
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let k = (
-                    c.frequency_hz,
-                    c.modem.clone(),
-                    c.variant.clone().unwrap_or_default(),
-                );
-                let s = snap.iter().find(|x| key(x) == k);
+                let s = match pairs[i] {
+                    crate::channels::Pair::Exact(j) | crate::channels::Pair::Wild(j) => snap.get(j),
+                    _ => None,
+                };
                 let origin = match s.map(|x| x["origin"].as_str().unwrap_or("")) {
                     Some("both") => "config + Atlas",
                     _ if sync => "local only",
@@ -495,7 +492,13 @@ impl App {
     /// Check the form and save the list through `channels.set`; a refusal stays in the form.
     pub fn form_save(&mut self, req: &mut Req, now: u64) {
         let Some(f) = self.form.clone() else { return };
-        let c = match crate::channels::from_fields(&f.fields) {
+        let mut fields = f.fields.clone();
+        if f.index.is_none() && fields[1].trim().is_empty() {
+            // A new row gets Atlas's default variant, so it can't miss the channel on Atlas.
+            let m = fields[0].trim().to_ascii_lowercase();
+            fields[1] = crate::config::default_variant(&m).unwrap_or("").into();
+        }
+        let c = match crate::channels::from_fields(&fields) {
             Ok(c) => c,
             Err(e) => {
                 self.form.as_mut().unwrap().error = Some(e);

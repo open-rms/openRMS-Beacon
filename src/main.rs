@@ -942,7 +942,17 @@ fn channels_cmd(cli: Option<PathBuf>, cmd: ChannelsCmd) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--modem is required"))?,
                 ..Default::default()
             };
+            let given = a.variant.is_some();
             apply_args(&mut c, a)?;
+            if !given {
+                if let Some(v) = config::default_variant(&c.modem) {
+                    println!(
+                        "      variant {v} (Atlas's default for {}; --variant changes it)",
+                        c.modem
+                    );
+                    c.variant = Some(v.into());
+                }
+            }
             let mut list = rows.clone();
             list.push(c);
             save(list)

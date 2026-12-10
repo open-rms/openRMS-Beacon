@@ -33,6 +33,65 @@ fn same_key(c: &Channel, k: &Option<(u64, String, String)>) -> bool {
     k.is_some() && c.key() == *k
 }
 
+/// How a config row matches the Atlas list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pair {
+    /// Same frequency, modem and variant.
+    Exact(usize),
+    /// The row has no variant, and Atlas has exactly one channel on that frequency and modem
+    /// (with a variant): the same channel (configs written before variants existed).
+    Wild(usize),
+    /// No variant, and several Atlas channels (or another config row) could be it: don't guess.
+    Ambiguous,
+    None,
+}
+
+/// Match each config row to at most one Atlas row; an Atlas row is matched at most once.
+pub fn pair(local: &[Channel], atlas: &[Channel]) -> Vec<Pair> {
+    let mut taken = vec![false; atlas.len()];
+    let mut out = vec![Pair::None; local.len()];
+    for (i, c) in local.iter().enumerate() {
+        if let Some(j) = atlas.iter().position(|a| same_key(a, &c.key())) {
+            if !taken[j] {
+                taken[j] = true;
+                out[i] = Pair::Exact(j);
+            }
+        }
+    }
+    for (i, c) in local.iter().enumerate() {
+        let no_variant = c.variant.as_deref().unwrap_or("").is_empty();
+        if out[i] != Pair::None || c.frequency_hz.is_none() || !no_variant {
+            continue;
+        }
+        let cands: Vec<usize> = (0..atlas.len())
+            .filter(|&j| {
+                atlas[j].frequency_hz == c.frequency_hz
+                    && atlas[j].modem == c.modem
+                    && atlas[j].variant.is_some()
+            })
+            .collect();
+        out[i] = match cands[..] {
+            [] => Pair::None,
+            [j] if !taken[j] => {
+                taken[j] = true;
+                Pair::Wild(j)
+            }
+            _ => Pair::Ambiguous,
+        };
+    }
+    out
+}
+
+fn matched(p: Pair) -> Option<usize> {
+    match p {
+        Pair::Exact(j) | Pair::Wild(j) => Some(j),
+        _ => None,
+    }
+}
+
+const AMBIGUOUS: &str = "no variant, and Atlas has several channels on this frequency and modem: \
+                         set the variant (channels edit N --variant ...)";
+
 /// The editable fields of a channel as text: modem, variant, frequency (MHz), service code, host.
 pub fn fields(c: &Channel) -> [String; 5] {
     [
@@ -100,28 +159,36 @@ pub fn plan_pull(local: &[Channel], atlas: &[Value]) -> (Vec<Channel>, Plan) {
     let mut out: Vec<Channel> = local.to_vec();
     let (mut diff, mut changed) = (Vec::new(), false);
     let atlas: Vec<Channel> = atlas.iter().filter_map(from_atlas).collect();
-    for a in &atlas {
-        match out.iter_mut().find(|c| same_key(c, &a.key())) {
-            Some(c) if c.code() != a.code() => {
+    let pairs = pair(local, &atlas);
+    for (i, p) in pairs.iter().enumerate() {
+        let c = &mut out[i];
+        match *p {
+            Pair::Wild(j) => {
+                // Converge: the row takes Atlas's variant (and code), so it matches exactly next time.
+                c.variant = atlas[j].variant.clone();
+                c.service_code = atlas[j].service_code.clone();
+                diff.push(format!("~ {}  (variant from Atlas)", describe(c)));
+                changed = true;
+            }
+            Pair::Exact(j) if c.code() != atlas[j].code() => {
                 diff.push(format!(
                     "~ {}  (Atlas lists it under {})",
                     describe(c),
-                    a.code()
+                    atlas[j].code()
                 ));
-                c.service_code = a.service_code.clone();
+                c.service_code = atlas[j].service_code.clone();
                 changed = true;
             }
-            Some(c) => diff.push(format!("= {}", describe(c))),
-            None => {
-                diff.push(format!("+ {}  (from Atlas)", describe(a)));
-                out.push(a.clone());
-                changed = true;
-            }
+            Pair::Exact(_) => diff.push(format!("= {}", describe(c))),
+            Pair::Ambiguous => diff.push(format!("? {}  ({AMBIGUOUS})", describe(c))),
+            Pair::None => diff.push(format!("local {}  (not on Atlas; kept)", describe(c))),
         }
     }
-    for c in local {
-        if !atlas.iter().any(|a| same_key(a, &c.key())) {
-            diff.push(format!("local {}  (not on Atlas; kept)", describe(c)));
+    for (j, a) in atlas.iter().enumerate() {
+        if !pairs.iter().any(|p| matched(*p) == Some(j)) {
+            diff.push(format!("+ {}  (from Atlas)", describe(a)));
+            out.push(a.clone());
+            changed = true;
         }
     }
     (out, Plan { diff, changed })
@@ -167,19 +234,28 @@ pub fn plan_push(
                 .into(),
         );
     }
-    let (mut body, mut diff, mut changed) = (Vec::new(), Vec::new(), false);
+    let mut parsed = Vec::new();
     for a in atlas {
-        let mut row = atlas_input(a);
         // A row we can't read would be left out of the PUT, and Atlas deletes what's left out.
-        let Some(ac) = from_atlas(a) else {
-            return Err(format!(
-                "Atlas sent a channel this version can't read ({a}); not pushing"
-            ));
-        };
-        match local.iter().find(|c| same_key(c, &ac.key())) {
+        parsed.push(from_atlas(a).ok_or_else(|| {
+            format!("Atlas sent a channel this version can't read ({a}); not pushing")
+        })?);
+    }
+    let pairs = pair(local, &parsed);
+    if let Some(i) = pairs.iter().position(|p| *p == Pair::Ambiguous) {
+        return Err(format!("{}: {AMBIGUOUS}", describe(&local[i])));
+    }
+    let (mut body, mut diff, mut changed) = (Vec::new(), Vec::new(), false);
+    for (j, (a, ac)) in atlas.iter().zip(&parsed).enumerate() {
+        let mut row = atlas_input(a);
+        match pairs
+            .iter()
+            .position(|p| matched(*p) == Some(j))
+            .map(|i| &local[i])
+        {
             Some(c) if c.service_code.is_some() && c.code() != ac.code() => {
                 c.check().map_err(|e| format!("{}: {e}", describe(c)))?;
-                diff.push(format!("~ {}  (was under {})", describe(c), ac.code()));
+                diff.push(format!("~ {}  (was under {})", describe(ac), ac.code()));
                 row["serviceCode"] = json!(c.code());
                 // Atlas drops an extra code equal to the main one; keep the list honest.
                 if let Some(x) = row["extraServiceCodes"].as_array_mut() {
@@ -187,29 +263,24 @@ pub fn plan_push(
                 }
                 changed = true;
             }
-            Some(_) => diff.push(format!("= {}", describe(&ac))),
+            Some(_) => diff.push(format!("= {}", describe(ac))),
             None => diff.push(format!(
                 "atlas {}  (not in the config; kept on Atlas)",
-                describe(&ac)
+                describe(ac)
             )),
         }
         body.push(row);
     }
-    let atlas_keys: Vec<_> = atlas
-        .iter()
-        .filter_map(from_atlas)
-        .map(|c| c.key())
-        .collect();
-    for c in local {
+    for (c, p) in local.iter().zip(&pairs) {
         if c.frequency_hz.is_none() {
             diff.push(format!("skip {}  (no frequency: local only)", describe(c)));
-        } else if !atlas_keys.contains(&c.key()) {
+        } else if *p == Pair::None {
             // Only rows the push adds or changes are checked: Atlas's own rows go back as they are.
             c.check().map_err(|e| format!("{}: {e}", describe(c)))?;
             diff.push(format!("+ {}", describe(c)));
             let mut row =
                 json!({"frequencyHz": c.frequency_hz, "modem": c.modem, "serviceCode": c.code()});
-            if let Some(v) = &c.variant {
+            if let Some(v) = c.variant.as_ref().filter(|v| !v.is_empty()) {
                 row["variant"] = json!(v);
             }
             body.push(row);
@@ -253,21 +324,29 @@ pub fn merged(local: &[Channel], atlas: Option<&[Channel]>) -> Vec<(Channel, Ori
     let Some(atlas) = atlas else {
         return local.iter().map(|c| (c.clone(), Origin::Local)).collect();
     };
+    let pairs = pair(local, atlas);
     let mut out: Vec<(Channel, Origin)> = atlas
         .iter()
-        .map(|a| match local.iter().find(|c| same_key(c, &a.key())) {
-            Some(c) => (
-                Channel {
-                    host: c.host.clone(),
-                    ..a.clone()
-                },
-                Origin::Both,
-            ),
-            None => (a.clone(), Origin::Atlas),
+        .enumerate()
+        .map(|(j, a)| {
+            match pairs
+                .iter()
+                .position(|p| matched(*p) == Some(j))
+                .map(|i| &local[i])
+            {
+                Some(c) => (
+                    Channel {
+                        host: c.host.clone(),
+                        ..a.clone()
+                    },
+                    Origin::Both,
+                ),
+                None => (a.clone(), Origin::Atlas),
+            }
         })
         .collect();
-    for c in local {
-        if !atlas.iter().any(|a| same_key(a, &c.key())) {
+    for (c, p) in local.iter().zip(&pairs) {
+        if matched(*p).is_none() {
             out.push((c.clone(), Origin::Local));
         }
     }
@@ -405,6 +484,72 @@ mod tests {
                 .unwrap_err()
                 .contains("can't read")
         );
+    }
+
+    /// Configs written before variants (no `variant`) against Atlas rows that have one.
+    #[test]
+    fn variantless_rows_match_and_converge() {
+        let freqs = [3_585_000, 7_101_500, 10_145_000, 14_105_000];
+        let local: Vec<Channel> = freqs
+            .iter()
+            .map(|&f| ch(f, "vara-hf", None, None))
+            .collect();
+        let atlas_rows: Vec<Value> = freqs
+            .iter()
+            .map(|&f| atlas(f, "vara-hf", Some("2300"), "PUBLIC"))
+            .collect();
+        // Push of the unchanged config adds nothing (no duplicates on Atlas).
+        let (body, p) = plan_push(&local, &atlas_rows, false).unwrap();
+        assert!(!p.changed, "{:?}", p.diff);
+        assert_eq!(body.len(), 4);
+        // Pull fills in the variant; pulling again changes nothing; then push changes nothing.
+        let (once, p1) = plan_pull(&local, &atlas_rows);
+        assert!(
+            p1.changed && p1.diff.iter().all(|l| l.starts_with("~ ")),
+            "{:?}",
+            p1.diff
+        );
+        assert_eq!(once.len(), 4, "no '+' copies: {once:?}");
+        assert!(once.iter().all(|c| c.variant.as_deref() == Some("2300")));
+        let (twice, p2) = plan_pull(&once, &atlas_rows);
+        assert!(!p2.changed, "{:?}", p2.diff);
+        assert_eq!(twice, once);
+        assert!(!plan_push(&once, &atlas_rows, false).unwrap().1.changed);
+        // The merged list uses Atlas's rows, not a local copy next to them.
+        let a: Vec<Channel> = atlas_rows.iter().filter_map(from_atlas).collect();
+        assert!(
+            merged(&local, Some(&a))
+                .iter()
+                .all(|(_, o)| *o == Origin::Both)
+        );
+    }
+
+    #[test]
+    fn variantless_row_with_several_candidates_is_not_guessed() {
+        let local = vec![ch(14_105_000, "vara-hf", None, None)];
+        let a = vec![
+            atlas(14_105_000, "vara-hf", Some("500"), "PUBLIC"),
+            atlas(14_105_000, "vara-hf", Some("2300"), "PUBLIC"),
+        ];
+        assert!(
+            plan_push(&local, &a, false)
+                .unwrap_err()
+                .contains("set the variant")
+        );
+        let (out, p) = plan_pull(&local, &a);
+        assert!(
+            p.diff[0].starts_with("? ") && p.diff[0].contains("set the variant"),
+            "{:?}",
+            p.diff
+        );
+        assert_eq!(out[0].variant, None, "not guessed");
+        // Two variant-less rows can't both be the one Atlas row.
+        let two = vec![
+            ch(7_101_500, "vara-hf", None, None),
+            ch(7_101_500, "vara-hf", None, Some("EMCOMM")),
+        ];
+        let one = vec![atlas(7_101_500, "vara-hf", Some("2300"), "PUBLIC")];
+        assert!(plan_push(&two, &one, false).is_err());
     }
 
     #[test]
