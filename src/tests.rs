@@ -111,6 +111,28 @@ fn known_frequency_survives_a_failed_poll_then_expires() {
     );
 }
 
+/// What the TUI's Status and Channels screens read: the matched channel and the limiter.
+#[test]
+fn snapshot_has_channels_and_limiter() {
+    let (rig, atlas) = (FakeRig::start(7_102_000), MockAtlas::start("{}"));
+    let two =
+        format!("{ONE_CHANNEL}[[node.channel]]\nmodem = \"ardop\"\nfrequency_hz = 14105000\n");
+    let mut b = beacon(&rig, &atlas, true, &two);
+    b.tick(Instant::now());
+    let n = &b.status()["nodes"][0];
+    let cur: Vec<_> = n["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["current"].clone())
+        .collect();
+    assert_eq!(cur, [true, false], "7.102000 is within 3 kHz of 7.101500");
+    assert_eq!(n["limiter"]["sentLastHour"], 1);
+    assert_eq!(n["limiter"]["failures"], 0);
+    assert!(n["limiter"]["nextBeat"].as_str().unwrap().ends_with('Z'));
+    assert!(n["limiter"]["holdUntil"].is_null());
+}
+
 #[test]
 fn honours_429_retry_after_without_retrying() {
     let (rig, atlas) = (FakeRig::start(7_101_500), MockAtlas::start("{}"));
@@ -325,7 +347,7 @@ fn mint_asks_for_the_beacon_key() {
     assert!(keys::mint(&keys::agent(), &acc.url, "wrong", "https://a", "n").is_err());
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("beacon-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -856,4 +878,99 @@ fn set_and_clear_update_status_at_once() {
         .push_back(mock::reply(429, r#"{"error":"rate_limited"}"#));
     assert!(b.call("state.clear", &json!({})).is_err());
     assert_eq!(active(&b), true, "a failed clear changes nothing");
+}
+
+/// The TUI's declare form against a real control socket, a real main loop and the mock Atlas:
+/// keys in, the PUT/DELETE out, and the answer on screen (with no key anywhere on it).
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn tui_declare_form_end_to_end() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    let d = Daemon::start("tui_declare", &atlas, &rig);
+    let sock = d.sock.clone();
+    let mut req = move |m: &str, p: Value| {
+        ipc::request_on(
+            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            m,
+            p,
+        )
+    };
+    let now = unix_now();
+    let mut app = tui::App::new();
+    // Until the main loop's first tick the snapshot is empty; the TUI's 2 s refresh covers that.
+    for _ in 0..100 {
+        app.refresh(&mut req, now, false);
+        if !app.atlas.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.down.is_none(), "{:?}", app.down);
+    assert!(matches!(&app.atlas[0].1, Ok(g) if g["status"] == "online"));
+    let mut press = |app: &mut tui::App, code: KeyCode| {
+        app.on_key(KeyEvent::from(code), &mut req, now);
+    };
+    press(&mut app, KeyCode::Char('4'));
+    press(&mut app, KeyCode::Right); // offline
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    for c in "mast down".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    for c in "3d".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    let msg = app.msg.clone().unwrap();
+    assert!(msg.0, "{msg:?}");
+    assert!(msg.1.contains("offline until"), "{msg:?}");
+    let put = {
+        let reqs = atlas.requests.lock().unwrap();
+        let r = reqs.iter().rfind(|r| r.method == "PUT").expect("a PUT");
+        assert_eq!(r.path, format!("/api/v1/me/gateways/{GW_ID}/state"));
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    assert_eq!(
+        put,
+        json!({"state": "offline", "note": "mast down", "until": utc(now + 3 * 86400)})
+    );
+    assert_eq!(
+        d.ok("status", Value::Null)["nodes"][0]["declaredActive"],
+        true
+    );
+
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let screen: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(screen.contains("offline until"), "{screen}");
+    assert!(!screen.contains(KEY));
+
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.msg.clone().unwrap().1.contains("on the air"));
+    assert!(
+        atlas
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "DELETE")
+    );
+    assert_eq!(
+        d.ok("status", Value::Null)["nodes"][0]["declaredActive"],
+        false
+    );
 }

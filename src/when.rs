@@ -27,6 +27,12 @@ pub fn until(s: &str, now: u64) -> Result<String, String> {
     Ok(utc(t as u64))
 }
 
+/// Unix seconds of one of our own UTC timestamps (`...Z`).
+#[cfg(feature = "tui")]
+pub fn at(s: &str) -> Option<i64> {
+    parse(s.trim(), 0)
+}
+
 fn parse(s: &str, now: u64) -> Option<i64> {
     for (unit, secs) in [('h', 3600), ('d', 86400)] {
         if let Some(n) = s.strip_suffix(unit).and_then(|n| n.parse::<i64>().ok()) {

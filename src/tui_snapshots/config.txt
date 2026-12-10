@@ -1,0 +1,30 @@
+ 1 Status │ 2 Channels │ 3 Log │ 4 Declare state │ 5 Config
+ openrms-beacon: Config ────────────────────────────────────────────────────────────────────────────
+file /etc/openrms-beacon/beacon.toml
+
+beacon.heartbeat_s       120              seconds between periodic heartbeats
+beacon.report_frequency  true             send the dial frequency (polls rigctld)
+beacon.report_busy       (default)        send busy when a modem session is up
+beacon.report_detected   (default)        send what detection found
+detect.enabled           (default)        look for listening modem ports
+detect.interval_s        (default)        seconds between detection runs
+rig.rigctld              127.0.0.1:4532   rigctld host:port (read-only use)
+rig.poll_s               (default)        seconds between rigctld reads
+
+Enter edits a value: the beacon checks it, saves the file atomically (old copy in .bak) and reloads.
+e opens $EDITOR on the whole file. atlas.url, atlas.issuer and atlas.key_file change only in the
+file itself.
+
+
+
+
+
+
+
+
+
+
+
+
+
+Up/Down key  Enter edit  e $EDITOR  Tab/1-5 screens  r refresh  q quit

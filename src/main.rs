@@ -18,6 +18,8 @@ mod keys;
 mod rig;
 #[cfg(target_os = "linux")]
 mod service;
+#[cfg(feature = "tui")]
+mod tui;
 mod when;
 
 use anyhow::{Result, bail};
@@ -108,6 +110,14 @@ hour per key."
         #[arg(long)]
         json: bool,
     },
+    /// Full-screen terminal view of the running beacon (status, channels, log, declare, config)
+    #[cfg(feature = "tui")]
+    #[command(
+        long_about = "A keyboard-driven terminal view of the running beacon, over its control \
+socket (like status, logs and config; it never reads the key). Screens: Status, Channels, Log, \
+Declare state, Config. Works over SSH. When stdout is not a terminal it prints `status` instead."
+    )]
+    Tui,
     /// The running beacon's recent log lines
     Logs {
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -241,6 +251,15 @@ fn main() {
             node,
             json,
         } => status(cli.config, declare, note, until, node, json),
+        #[cfg(feature = "tui")]
+        Cmd::Tui => {
+            use std::io::IsTerminal;
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                tui::run()
+            } else {
+                status(cli.config, None, None, None, None, false)
+            }
+        }
         Cmd::Logs { lines } => {
             ctl("logs.tail", json!({"n": lines})).map(|v| print_lines(&v["lines"]))
         }
@@ -526,20 +545,24 @@ fn ctl(method: &str, params: Value) -> Result<Value> {
         Ok(v) => Ok(v),
         Err(ipc::CallError::Failed(e)) => bail!("{e}"),
         Err(ipc::CallError::NoDaemon(paths)) => {
-            let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-            eprintln!(
-                "no running beacon answered (looked for {}).\n\
-                 Start it with `openrms-beacon run`, or `sudo systemctl start openrms-beacon` for the \
-                 service; to use the service's socket your user must be in the openrms-beacon group.",
-                if list.is_empty() {
-                    "a control socket: not available on this OS yet".into()
-                } else {
-                    list.join(", ")
-                }
-            );
+            eprintln!("{}", no_daemon_hint(&paths));
             std::process::exit(EXIT_NO_DAEMON);
         }
     }
+}
+
+fn no_daemon_hint(paths: &[PathBuf]) -> String {
+    let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    format!(
+        "no running beacon answered (looked for {}).\n\
+         Start it with `openrms-beacon run`, or `sudo systemctl start openrms-beacon` for the \
+         service; to use the service's socket your user must be in the openrms-beacon group.",
+        if list.is_empty() {
+            "a control socket: not available on this OS yet".into()
+        } else {
+            list.join(", ")
+        }
+    )
 }
 
 fn print_lines(v: &Value) {
@@ -623,21 +646,9 @@ fn status(
         .map(|u| when::until(&u, unix_now()))
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let (method, mut params) = match d.as_str() {
-        "ok" => ("state.clear", json!({})),
-        s => (
-            "state.set",
-            json!({"state": if s == "down" { "maintenance" } else { "offline" }}),
-        ),
-    };
+    let (method, mut params) = declare_call(&d, note, until);
     if let Some(n) = node {
         params["node"] = n.into();
-    }
-    if let Some(n) = note {
-        params["note"] = n.into();
-    }
-    if let Some(u) = until {
-        params["until"] = u.into();
     }
     let r = match ipc::request(method, params.clone()) {
         Ok(v) => v,
@@ -663,6 +674,21 @@ fn status(
         ),
     }
     Ok(())
+}
+
+/// `down|offline|ok`, a note and a normalised until, as a control-socket call (CLI and TUI).
+fn declare_call(state: &str, note: Option<String>, until: Option<String>) -> (&'static str, Value) {
+    if state == "ok" {
+        return ("state.clear", json!({}));
+    }
+    let mut params = json!({"state": if state == "down" { "maintenance" } else { "offline" }});
+    if let Some(n) = note {
+        params["note"] = n.into();
+    }
+    if let Some(u) = until {
+        params["until"] = u.into();
+    }
+    ("state.set", params)
 }
 
 /// Atlas's view of a node: listing status and the declared state.

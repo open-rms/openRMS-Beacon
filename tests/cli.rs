@@ -227,6 +227,12 @@ fn control_commands_against_a_running_beacon() {
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("openrms-beacon run"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("atlas: openrms listing online"));
+    if cfg!(feature = "tui") {
+        // Not a terminal (captured stdout): `tui` prints `status`, same hint and exit code.
+        let tui = beacon(&cfg, "tui").output().unwrap();
+        assert_eq!(tui.status.code(), Some(3));
+        assert_eq!(tui.stdout, out.stdout);
+    }
     // A bare date two days ahead (local) goes out as a full UTC timestamp.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -288,6 +294,9 @@ fn control_commands_against_a_running_beacon() {
         human.contains("last heartbeat ok") && human.contains("atlas: openrms listing online"),
         "{human}"
     );
+    if cfg!(feature = "tui") {
+        assert!(run(&["tui"]).contains("last heartbeat ok"));
+    }
     assert!(run(&["logs", "-n", "100"]).contains("heartbeat ok"));
     assert!(run(&["config", "get"]).contains("N0CALL-10"));
     assert!(run(&["config", "set", "beacon.report_busy", "true"]).contains("reloaded"));
