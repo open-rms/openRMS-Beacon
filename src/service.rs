@@ -1191,16 +1191,37 @@ mod tests {
                 .arg(&f)
                 .output()
                 .unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let ours: Vec<&str> = all.lines().filter(|l| l.contains(UNIT)).collect();
             // --user verify needs a user manager; without one, skip rather than fail.
-            if args[0] == "--user" && err.contains("Failed to") {
+            if args[0] == "--user" && all.contains("Failed to") && ours.is_empty() {
                 continue;
             }
-            assert!(
-                out.status.success() && err.trim().is_empty(),
-                "{args:?}: {err}"
-            );
+            // Only lines about our file count: the host's own units may draw warnings too
+            // (GitHub runners: xfs_scrub_all.service, walinuxagent.service). A failing exit
+            // counts only when our unit is what it complains about.
+            assert!(ours.is_empty(), "{args:?}: {ours:?}\n{all}");
         }
+        // The filter still catches problems in our own file.
+        let f = dir.join(UNIT);
+        let broken =
+            SYSTEM_UNIT.replace("/usr/local/bin/openrms-beacon", &exe.display().to_string());
+        std::fs::write(&f, format!("{broken}BogusKey=1\n")).unwrap();
+        let out = Command::new("systemd-analyze")
+            .arg("verify")
+            .arg(&f)
+            .output()
+            .unwrap();
+        let all = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            all.lines()
+                .any(|l| l.contains(UNIT) && l.contains("BogusKey")),
+            "{all}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
