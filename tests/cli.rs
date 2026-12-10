@@ -292,7 +292,11 @@ fn control_commands(name: &str, tcp: bool) {
     let u = sent["until"].as_str().unwrap();
     assert!(u.ends_with('Z') && u.len() == 20, "{until} sent as {u}");
 
-    let mut child = beacon(&cfg, "run").stderr(Stdio::null()).spawn().unwrap();
+    let log = cfg.with_file_name("run.log");
+    let mut child = beacon(&cfg, "run")
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
     let t0 = Instant::now();
     while atlas.beats().is_empty() && t0.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
@@ -309,9 +313,11 @@ fn control_commands(name: &str, tcp: bool) {
         text
     };
     let status = run(&["status", "--json"]);
-    if tcp || cfg!(windows) {
-        assert!(cfg.with_file_name("ctl").exists() && !cfg.with_file_name("ctl.sock").exists());
-    }
+    let token = (tcp || cfg!(windows)).then(|| {
+        assert!(!cfg.with_file_name("ctl.sock").exists());
+        let ctl = std::fs::read_to_string(cfg.with_file_name("ctl")).unwrap();
+        ctl.lines().nth(1).unwrap().to_string()
+    });
     let v: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(v["nodes"][0]["id"], mock::GW_ID);
     let human = run(&["status"]);
@@ -335,6 +341,13 @@ fn control_commands(name: &str, tcp: bool) {
     assert!(!bad.status.success());
     child.kill().unwrap();
     let _ = child.wait();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("control channel"), "{logged}");
+    if let Some(t) = token {
+        assert_eq!(t.len(), 64);
+        assert!(!logged.contains(&t), "token logged");
+    }
+    assert!(!logged.contains("secret"), "key logged");
     assert_eq!(
         atlas.beats().len(),
         1,
