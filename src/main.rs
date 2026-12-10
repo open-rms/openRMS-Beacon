@@ -21,11 +21,15 @@ mod keys;
 mod rig;
 #[cfg(target_os = "linux")]
 mod service;
+#[cfg(any(target_os = "linux", windows, test))]
+mod svcplan;
 #[cfg(feature = "gui")]
 mod tray;
 #[cfg(feature = "tui")]
 mod tui;
 mod when;
+#[cfg(any(windows, test))]
+mod winplan;
 #[cfg(windows)]
 mod winsvc;
 
@@ -675,8 +679,64 @@ fn service_cmd(config: Option<PathBuf>, cmd: ServiceCmd) -> i32 {
     }
 }
 
-/// shortcut: Windows (a real Windows Service) and macOS come later.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn service_cmd(config: Option<PathBuf>, cmd: ServiceCmd) -> i32 {
+    use svcplan::Opts;
+    let sys = winsvc::Windows;
+    match cmd {
+        ServiceCmd::Install(a) => winplan::install(
+            &Opts {
+                yes: a.yes,
+                user: a.user,
+                config,
+                callsign: a.callsign,
+                atlas_url: a.atlas_url,
+                rigctld: a.rigctld,
+                key_file: a.key_file,
+                key_from_env: a.key_from_env,
+                no_start: a.no_start,
+                no_enable: a.no_enable && !a.enable,
+                no_gui_autostart: a.no_gui_autostart,
+                dry_run: a.dry_run,
+                json: a.json,
+                root: a.root,
+                purge: false,
+            },
+            &sys,
+        ),
+        ServiceCmd::Uninstall {
+            yes,
+            user,
+            purge,
+            dry_run,
+            json,
+            root,
+        } => {
+            let o = Opts {
+                yes,
+                user,
+                purge,
+                dry_run,
+                json,
+                root,
+                ..Default::default()
+            };
+            if user {
+                return winplan::refuse(&o, "--user is Linux only");
+            }
+            winplan::uninstall(&o, &sys)
+        }
+        ServiceCmd::Start(_) => winsvc::control("start", false),
+        ServiceCmd::Stop(_) => winsvc::control("stop", false),
+        ServiceCmd::Restart(_) => winsvc::control("restart", false),
+        ServiceCmd::Enable(_) => winsvc::control("enable", false),
+        ServiceCmd::Disable(_) => winsvc::control("disable", false),
+        ServiceCmd::Status { json, .. } => winsvc::control("status", json),
+    }
+}
+
+/// shortcut: macOS is not a target.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn service_cmd(_config: Option<PathBuf>, _cmd: ServiceCmd) -> i32 {
     eprintln!("`service` is not implemented yet on this OS (Linux systemd only)");
     EXIT_NO_DAEMON

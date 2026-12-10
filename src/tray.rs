@@ -345,8 +345,10 @@ fn probe_host(snap: Option<&Value>, cli: Option<&PathBuf>, login: bool) -> Host 
         });
     #[cfg(target_os = "linux")]
     let (installed, enabled, active) = crate::service::unit_state(crate::service::has_user_unit());
-    #[cfg(not(target_os = "linux"))]
-    let (installed, enabled, active) = (false, None, None); // no Windows service yet
+    #[cfg(windows)]
+    let (installed, enabled, active) = crate::winsvc::state();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let (installed, enabled, active) = (false, None, None);
     Host {
         installed,
         active,
@@ -365,7 +367,17 @@ fn service(verb: &'static str) {
             eprintln!("systemctl {verb} failed");
         }
     });
-    #[cfg(not(target_os = "linux"))]
+    // Start/stop: any local user (the service's SDDL); start at boot: UAC.
+    #[cfg(windows)]
+    std::thread::spawn(move || match verb {
+        "enable" | "disable" => crate::winsvc::control_elevated(verb),
+        _ => {
+            if crate::winsvc::control(verb, false) != 0 {
+                eprintln!("service {verb} failed");
+            }
+        }
+    });
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = verb;
 }
 
