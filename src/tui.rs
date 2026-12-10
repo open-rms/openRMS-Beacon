@@ -119,6 +119,40 @@ pub struct App {
     pub rejected: Option<String>,
     /// Text being typed into the selected field; keys go here while it is Some.
     pub edit: Option<String>,
+    /// Channels screen: the selected row, the open add/edit form, a pending delete, and a
+    /// pull/push preview waiting for `y`.
+    pub chan_sel: usize,
+    pub form: Option<ChanForm>,
+    pub chan_delete: Option<usize>,
+    pub preview: Option<(&'static str, Value)>,
+}
+
+/// The channel add/edit form. `index`: the config row being edited, None for a new one.
+#[derive(Clone, Debug, Default)]
+pub struct ChanForm {
+    pub index: Option<usize>,
+    pub fields: [String; 5],
+    pub field: usize,
+    /// Why the beacon refused it (shown under the form; the form stays open).
+    pub error: Option<String>,
+}
+
+pub const FORM_LABELS: [&str; 5] = ["modem", "variant", "frequency", "service code", "host"];
+pub const FORM_HINTS: [&str; 5] = [
+    "vara-hf, vara-fm, ardop, packet, pactor, mercury, ...",
+    "e.g. 2300 (VARA HF), NARROW/WIDE (VARA FM); may be empty",
+    "14.110 (MHz), 14110kHz or 14110000 (Hz)",
+    "empty: PUBLIC (Mercury, XARA... their own)",
+    "the modem's local host:port, for detection; may be empty",
+];
+
+/// One row of the Channels table. `index`: the config row (None: on Atlas only, not editable).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChanRow {
+    pub index: Option<usize>,
+    pub current: bool,
+    /// modem (+variant), frequency, service code, host, where it comes from.
+    pub cells: [String; 5],
 }
 
 impl App {
@@ -144,6 +178,10 @@ impl App {
             sel: 0,
             rejected: None,
             edit: None,
+            chan_sel: 0,
+            form: None,
+            chan_delete: None,
+            preview: None,
         }
     }
 
@@ -210,6 +248,10 @@ impl App {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        if self.form.is_some() && self.tab == Tab::Channels {
+            self.form_key(k, req, now);
+            return Action::None;
+        }
         if let Some(buf) = &mut self.edit {
             match k.code {
                 KeyCode::Esc => self.edit = None,
@@ -273,9 +315,275 @@ impl App {
                 self.edit = Some(self.value(KEYS[self.sel].0).unwrap_or_default())
             }
             (Tab::Config, KeyCode::Char('e')) => return Action::Edit,
+            (Tab::Channels, code) => self.channels_key(code, req, now),
             _ => {}
         }
         Action::None
+    }
+
+    fn channels_key(&mut self, code: KeyCode, req: &mut Req, now: u64) {
+        let n = self.channel_rows().len();
+        let confirm = matches!(code, KeyCode::Char('y'));
+        if let (Some(i), true) = (self.chan_delete.take(), confirm) {
+            return self.chan_remove(i, req, now);
+        }
+        if self.preview.is_some() {
+            if confirm {
+                self.preview_apply(req, now);
+            } else {
+                self.preview = None;
+                self.msg = Some((true, "nothing changed".into()));
+            }
+            return;
+        }
+        let sel = self.channel_rows().get(self.chan_sel).and_then(|r| r.index);
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.chan_sel = self.chan_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.chan_sel = (self.chan_sel + 1).min(n.saturating_sub(1))
+            }
+            KeyCode::Char('a') => self.form_open(None),
+            KeyCode::Enter | KeyCode::Char('e') if sel.is_some() => self.form_open(sel),
+            KeyCode::Char('d') if sel.is_some() => {
+                self.chan_delete = sel;
+                self.msg = Some((
+                    true,
+                    "delete this channel from the config? y deletes, any other key keeps it".into(),
+                ));
+            }
+            KeyCode::Enter | KeyCode::Char('e' | 'd') => self.msg = Some((
+                false,
+                "that row is on Atlas only: change it on the website, or pull it into the config"
+                    .into(),
+            )),
+            KeyCode::Char('p') => self.preview_ask("channels.pull", req),
+            KeyCode::Char('u') => self.preview_ask("channels.push", req),
+            _ => {}
+        }
+    }
+
+    fn form_key(&mut self, k: KeyEvent, req: &mut Req, now: u64) {
+        let Some(f) = &mut self.form else { return };
+        match k.code {
+            KeyCode::Esc => self.form = None,
+            KeyCode::Enter => self.form_save(req, now),
+            KeyCode::Up | KeyCode::BackTab => f.field = f.field.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => f.field = (f.field + 1).min(4),
+            KeyCode::Backspace => {
+                f.fields[f.field].pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                f.fields[f.field].push(c)
+            }
+            _ => {}
+        }
+    }
+
+    /// The config's channels as the file has them now.
+    pub fn config_channels(&self) -> Vec<crate::config::Channel> {
+        crate::config::Config::parse(&self.cfg_toml)
+            .ok()
+            .and_then(|c| c.node.into_iter().next())
+            .map(|n| n.channel)
+            .unwrap_or_default()
+    }
+
+    /// The config's channels (numbered, editable), then Atlas's others (sync pull), with where
+    /// each comes from and which one the dial is on.
+    pub fn channel_rows(&self) -> Vec<ChanRow> {
+        let snap: Vec<Value> = self
+            .nodes()
+            .first()
+            .and_then(|n| n["channels"].as_array().cloned())
+            .unwrap_or_default();
+        let key = |c: &Value| {
+            (
+                c["frequencyHz"].as_u64(),
+                text(&c["modem"]),
+                c["variant"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        let sync = self
+            .snap
+            .as_ref()
+            .is_some_and(|s| s["sync"]["channels"].as_str().is_some_and(|m| m != "off"));
+        let cells =
+            |modem: &str, variant: &str, f: Option<u64>, code: String, host: &str, origin: &str| {
+                [
+                    format!("{modem} {variant}").trim().to_string(),
+                    f.map(mhz).unwrap_or("-".into()),
+                    code,
+                    if host.is_empty() {
+                        "(default port)".into()
+                    } else {
+                        host.into()
+                    },
+                    origin.into(),
+                ]
+            };
+        let mut rows: Vec<ChanRow> = self
+            .config_channels()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let k = (
+                    c.frequency_hz,
+                    c.modem.clone(),
+                    c.variant.clone().unwrap_or_default(),
+                );
+                let s = snap.iter().find(|x| key(x) == k);
+                let origin = match s.map(|x| x["origin"].as_str().unwrap_or("")) {
+                    Some("both") => "config + Atlas",
+                    _ if sync => "local only",
+                    _ => "config",
+                };
+                ChanRow {
+                    index: Some(i),
+                    current: s.is_some_and(|x| x["current"] == true),
+                    cells: cells(
+                        &c.modem,
+                        c.variant.as_deref().unwrap_or(""),
+                        c.frequency_hz,
+                        c.code(),
+                        c.host.as_deref().unwrap_or(""),
+                        origin,
+                    ),
+                }
+            })
+            .collect();
+        for x in snap.iter().filter(|x| x["origin"] == "atlas") {
+            rows.push(ChanRow {
+                index: None,
+                current: x["current"] == true,
+                cells: cells(
+                    &text(&x["modem"]),
+                    x["variant"].as_str().unwrap_or(""),
+                    x["frequencyHz"].as_u64(),
+                    text(&x["serviceCode"]),
+                    "",
+                    "Atlas only",
+                ),
+            });
+        }
+        rows
+    }
+
+    /// Open the form on config row `index`, or empty for a new channel.
+    pub fn form_open(&mut self, index: Option<usize>) {
+        let fields = index
+            .and_then(|i| self.config_channels().get(i).map(crate::channels::fields))
+            .unwrap_or_default();
+        self.form = Some(ChanForm {
+            index,
+            fields,
+            field: 0,
+            error: None,
+        });
+    }
+
+    /// Check the form and save the list through `channels.set`; a refusal stays in the form.
+    pub fn form_save(&mut self, req: &mut Req, now: u64) {
+        let Some(f) = self.form.clone() else { return };
+        let c = match crate::channels::from_fields(&f.fields) {
+            Ok(c) => c,
+            Err(e) => {
+                self.form.as_mut().unwrap().error = Some(e);
+                return;
+            }
+        };
+        let base = self.config_channels();
+        let mut list = base.clone();
+        match f.index {
+            Some(i) if i < list.len() => list[i] = c,
+            _ => list.push(c),
+        }
+        match self.save_channels(list, base, req, now) {
+            Ok(m) => {
+                self.form = None;
+                self.msg = Some((true, m));
+            }
+            Err(e) => self.form.as_mut().unwrap().error = Some(e),
+        }
+    }
+
+    pub fn chan_remove(&mut self, i: usize, req: &mut Req, now: u64) {
+        let base = self.config_channels();
+        let mut list = base.clone();
+        if i >= list.len() {
+            return;
+        }
+        let gone = list.remove(i);
+        self.msg = Some(match self.save_channels(list, base, req, now) {
+            Ok(_) => (
+                true,
+                format!(
+                    "removed {} from the config (old copy kept as .bak)",
+                    crate::channels::describe(&gone)
+                ),
+            ),
+            Err(e) => (false, format!("not removed: {e}")),
+        });
+        self.chan_sel = self
+            .chan_sel
+            .min(self.channel_rows().len().saturating_sub(1));
+    }
+
+    fn save_channels(
+        &mut self,
+        list: Vec<crate::config::Channel>,
+        base: Vec<crate::config::Channel>,
+        req: &mut Req,
+        now: u64,
+    ) -> Result<String, String> {
+        let r = req("channels.set", json!({"channels": list, "base": base})).map_err(err_text)?;
+        self.refresh(req, now, false);
+        Ok(match r["reload"]["error"].as_str() {
+            Some(e) => format!("saved, but the reload failed: {e}"),
+            None => "saved and reloaded".into(),
+        })
+    }
+
+    /// `p` / `u`: ask the beacon what a pull or push would change; `y` then applies it.
+    pub fn preview_ask(&mut self, method: &'static str, req: &mut Req) {
+        self.msg = Some(match req(method, json!({})) {
+            Ok(r) if r["changed"] == true => {
+                self.preview = Some((method, r["diff"].clone()));
+                (
+                    true,
+                    format!(
+                        "{}: y applies, any other key cancels",
+                        if method == "channels.pull" {
+                            "pull into the config"
+                        } else {
+                            "push to Atlas"
+                        }
+                    ),
+                )
+            }
+            Ok(_) => (true, "nothing to change: the config and Atlas agree".into()),
+            Err(e) => (false, err_text(e)),
+        });
+    }
+
+    pub fn preview_apply(&mut self, req: &mut Req, now: u64) {
+        let Some((method, diff)) = self.preview.take() else {
+            return;
+        };
+        self.msg = Some(match req(method, json!({"apply": true, "diff": diff})) {
+            Ok(r) if method == "channels.push" => (
+                true,
+                format!(
+                    "Atlas: {} added, {} updated, nothing removed",
+                    r["result"]["added"], r["result"]["updated"]
+                ),
+            ),
+            Ok(_) => (
+                true,
+                "pulled into the config (old copy kept as .bak)".into(),
+            ),
+            Err(e) => (false, err_text(e)),
+        });
+        self.refresh(req, now, false);
     }
 
     fn scroll(&mut self, by: isize) {
@@ -448,10 +756,17 @@ impl App {
         if self.edit.is_some() {
             return vec![Line::raw("typing: Enter keeps  Esc cancels  Ctrl-C quits")];
         }
+        if self.form.is_some() && self.tab == Tab::Channels {
+            return vec![
+                Line::raw("Up/Down field  type to change  Backspace"),
+                Line::raw("Enter saves  Esc cancels  Ctrl-C quits"),
+            ];
+        }
         let tab = match self.tab {
             Tab::Log => "Up/Down PgUp/PgDn scroll  Home top  End/f follow",
             Tab::Declare => "Up/Down field  Left/Right state  Enter edit  s send  c clear",
             Tab::Config => "Up/Down key  Enter edit  e $EDITOR",
+            Tab::Channels => "Up/Down  a add  Enter edit  d delete  p pull  u push",
             _ => "",
         };
         vec![
@@ -578,9 +893,10 @@ impl App {
     /// The Channels screen: lines above the table, then rows (current?, node, modem,
     /// frequency, host).
     #[allow(clippy::type_complexity)]
-    pub fn channels_view(&self) -> (Vec<Line<'static>>, Vec<(bool, [String; 4])>) {
+    /// The Channels screen's lines above the table: dial, detection, sync, warnings.
+    pub fn channels_view(&self) -> Vec<Line<'static>> {
         let Some(s) = &self.snap else {
-            return Default::default();
+            return Vec::new();
         };
         let mut head = vec![match (
             s["reporting"]["frequency"].as_bool(),
@@ -606,7 +922,17 @@ impl App {
             "detection: off (detect.enabled)".to_string()
         };
         head.push(Line::raw(detect));
-        let mut rows = Vec::new();
+        head.push(Line::raw(match s["sync"]["channels"].as_str() {
+            Some("pull") => format!(
+                "sync: pull: Atlas's channels are used, refreshed every {} h",
+                text(&s["sync"]["everyH"])
+            ),
+            Some("push") => format!(
+                "sync: push: the config's channels go to Atlas every {} h",
+                text(&s["sync"]["everyH"])
+            ),
+            _ => "sync: off (beacon.sync_channels); pull and push on request".into(),
+        }));
         for n in self.nodes() {
             let unlisted = strings(&n["lastHeartbeat"]["warnings"])
                 .iter()
@@ -615,62 +941,120 @@ impl App {
                 head.push(Line::styled(
                     format!(
                         "{}: Atlas says frequency_unlisted: the dial is not on a channel Atlas \
-                         lists for this gateway. Add the channel on Atlas, or retune.",
+                         lists for this gateway. Add the channel and push it to Atlas, or retune.",
                         text(&n["callsign"])
                     ),
                     Style::new().fg(Color::Yellow),
                 ));
             }
-            for c in n["channels"].as_array().into_iter().flatten() {
-                rows.push((
-                    c["current"] == true,
-                    [
-                        text(&n["callsign"]),
-                        text(&c["modem"]),
-                        c["frequencyHz"].as_u64().map(mhz).unwrap_or("-".into()),
-                        c["host"].as_str().unwrap_or("(default port)").to_string(),
-                    ],
-                ));
+        }
+        if let Some(n) = self.nodes().first() {
+            if let Some(why) = n["syncStopped"].as_str() {
+                head.push(red(format!(
+                    "channel sync stopped until the next reload: {why}"
+                )));
             }
         }
-        (head, rows)
+        head
     }
 
     fn draw_channels(&self, f: &mut Frame, area: Rect) {
-        let (head, rows) = self.channels_view();
-        let rows: Vec<Row> = rows
-            .into_iter()
-            .map(|(cur, [a, b, c, d])| {
-                let row = Row::new(vec![if cur { ">" } else { "" }.to_string(), a, b, c, d]);
-                if cur {
-                    row.style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
+        let mut head = self.channels_view();
+        let rows = self.channel_rows();
+        // Below the table: the form, or a pull/push preview.
+        let mut below: Vec<Line> = Vec::new();
+        if let Some(fm) = &self.form {
+            below.push(
+                Line::raw(if fm.index.is_some() {
+                    "Edit channel"
                 } else {
-                    row
-                }
-            })
-            .collect();
-        let hl = (head.len() as u16 + 1).min(area.height);
-        let [top, table] =
-            Layout::vertical([Constraint::Length(hl), Constraint::Min(0)]).areas(area);
-        f.render_widget(Paragraph::new(head).wrap(Wrap { trim: false }), top);
+                    "New channel"
+                })
+                .style(Style::new().add_modifier(Modifier::BOLD)),
+            );
+            for (i, l) in FORM_LABELS.iter().enumerate() {
+                let sel = i == fm.field;
+                let val = format!("{:>13}: {}{}", l, fm.fields[i], if sel { "_" } else { "" });
+                below.push(if sel {
+                    Line::from(vec![
+                        Span::styled(val, Style::new().add_modifier(Modifier::REVERSED)),
+                        Span::raw(format!("  {}", FORM_HINTS[i]))
+                            .style(Style::new().add_modifier(Modifier::DIM)),
+                    ])
+                } else {
+                    Line::raw(val)
+                });
+            }
+            if let Some(e) = &fm.error {
+                below.push(red(format!("not saved: {e}")));
+            }
+        } else if let Some((m, diff)) = &self.preview {
+            below.push(
+                Line::raw(if *m == "channels.pull" {
+                    "Pull from Atlas into the config:"
+                } else {
+                    "Push the config's channels to Atlas:"
+                })
+                .style(Style::new().add_modifier(Modifier::BOLD)),
+            );
+            below.extend(strings(diff).into_iter().map(Line::raw));
+        }
         if rows.is_empty() {
-            f.render_widget(Paragraph::new("no [[node.channel]] configured"), table);
+            head.push(Line::raw("no channels yet: a adds one, p pulls Atlas's"));
+        }
+        let hl = (head.len() as u16 + 1).min(area.height);
+        let bl = (below.len() as u16 + 1).min(area.height.saturating_sub(hl + 2));
+        let [top, table, bottom] = Layout::vertical([
+            Constraint::Length(hl),
+            Constraint::Min(0),
+            Constraint::Length(bl),
+        ])
+        .areas(area);
+        f.render_widget(Paragraph::new(head).wrap(Wrap { trim: false }), top);
+        f.render_widget(Paragraph::new(below).wrap(Wrap { trim: false }), bottom);
+        if rows.is_empty() {
             return;
         }
-        let t = Table::new(
-            rows,
-            [
-                Constraint::Length(1),
-                Constraint::Length(12),
-                Constraint::Length(10),
-                Constraint::Length(14),
-                Constraint::Min(10),
-            ],
-        )
-        .header(
-            Row::new(vec!["", "node", "modem", "frequency", "host"])
-                .style(Style::new().add_modifier(Modifier::UNDERLINED)),
-        );
+        // Narrow terminals drop the host column first.
+        let wide = area.width >= 90;
+        let rows: Vec<Row> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let n = r.index.map(|i| (i + 1).to_string()).unwrap_or("-".into());
+                let mut cells = vec![if r.current { ">" } else { "" }.to_string(), n];
+                let [m, f, c, h, o] = r.cells;
+                cells.extend([m, f, c]);
+                if wide {
+                    cells.push(h);
+                }
+                cells.push(o);
+                let mut st = Style::new();
+                if r.current {
+                    st = st.add_modifier(Modifier::BOLD);
+                }
+                if i == self.chan_sel && self.form.is_none() {
+                    st = st.add_modifier(Modifier::REVERSED);
+                }
+                Row::new(cells).style(st)
+            })
+            .collect();
+        let mut widths = vec![
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(13),
+            Constraint::Length(14),
+            Constraint::Length(7),
+        ];
+        let mut names = vec!["", "#", "modem", "frequency", "code"];
+        if wide {
+            widths.push(Constraint::Length(16));
+            names.push("host");
+        }
+        widths.push(Constraint::Min(10));
+        names.push("from");
+        let t = Table::new(rows, widths)
+            .header(Row::new(names).style(Style::new().add_modifier(Modifier::UNDERLINED)));
         f.render_widget(t, table);
     }
 
@@ -1038,15 +1422,19 @@ mod tests {
                 "lastHeartbeat": {"at": "2026-12-09T11:59:18Z", "ok": true, "sent": {}, "warnings": ["frequency_unlisted"]},
                 "limiter": {"sentLastHour": 3, "hourlyCap": 90, "failures": 0, "nextBeat": "2026-12-09T12:01:18Z", "holdUntil": null},
                 "channels": [
-                    {"modem": "ardop", "frequencyHz": 7_101_500, "host": null, "current": true},
-                    {"modem": "vara", "frequencyHz": 14_105_000, "host": "127.0.0.1:8300", "current": false},
+                    {"modem": "ardop", "variant": "500", "frequencyHz": 7_101_500, "host": null, "current": true, "origin": "both", "serviceCode": "PUBLIC"},
+                    {"modem": "vara-hf", "variant": "2300", "frequencyHz": 14_105_000, "host": null, "current": false, "origin": "atlas", "serviceCode": "EMCOMM"},
+                    {"modem": "packet", "frequencyHz": 145_010_000, "host": "127.0.0.1:8001", "current": false, "origin": "local", "serviceCode": "PUBLIC"},
                 ],
             }],
+            "sync": {"channels": "pull", "everyH": 6},
         })
     }
 
     const TOML: &str = "[atlas]\nurl = \"https://atlas.example\"\n[beacon]\nheartbeat_s = 120\nreport_frequency = true\n\
-                        [rig]\nrigctld = \"127.0.0.1:4532\"\n[[node]]\ncallsign = \"N0CALL-10\"\n";
+                        sync_channels = \"pull\"\n[rig]\nrigctld = \"127.0.0.1:4532\"\n[[node]]\ncallsign = \"N0CALL-10\"\n\
+                        [[node.channel]]\nmodem = \"ardop\"\nvariant = \"500\"\nfrequency_hz = 7101500\n\
+                        [[node.channel]]\nmodem = \"packet\"\nfrequency_hz = 145010000\nhost = \"127.0.0.1:8001\"\n";
 
     /// A daemon stand-in that records every call; `up: false` answers like no socket at all.
     fn fake(calls: &Calls, up: bool) -> impl FnMut(&str, Value) -> Result<Value, CallError> {
@@ -1076,6 +1464,18 @@ mod tests {
                 }
                 "config.set" => {
                     json!({"written": "x", "backup": "x.bak", "reload": {"reloaded": true}})
+                }
+                "channels.set" if p["channels"].to_string().contains("28120000") => {
+                    return Err(CallError::Failed(
+                        "the channels changed since you loaded them; look again".into(),
+                    ));
+                }
+                "channels.set" => {
+                    json!({"written": "x", "backup": "x.bak", "reload": {"reloaded": true}})
+                }
+                "channels.pull" | "channels.push" => {
+                    json!({"changed": true, "diff": ["= 7.101500 MHz ardop 500 (PUBLIC)", "+ 14.105000 MHz vara-hf 2300 (EMCOMM)  (from Atlas)"],
+                           "result": {"added": 1, "updated": 0}})
                 }
                 _ => return Err(CallError::Failed(format!("unknown method {m}"))),
             })
@@ -1157,8 +1557,128 @@ mod tests {
         key(&mut a, &c, KeyCode::Esc);
         key(&mut a, &c, KeyCode::Char('5'));
         snapshot("config", &a);
+        key(&mut a, &c, KeyCode::Char('2'));
+        key(&mut a, &c, KeyCode::Char('a'));
+        typing(&mut a, &c, "vara");
+        key(&mut a, &c, KeyCode::Enter);
+        snapshot("channels_form", &a);
+        key(&mut a, &c, KeyCode::Esc);
+        key(&mut a, &c, KeyCode::Char('p'));
+        snapshot("channels_preview", &a);
         let (a, _) = app(false);
         snapshot("daemon_down", &a);
+    }
+
+    #[test]
+    fn channel_editor() {
+        let (mut a, c) = app(true);
+        key(&mut a, &c, KeyCode::Char('2'));
+        let rows = a.channel_rows();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.index, r.cells[4].as_str(), r.current))
+                .collect::<Vec<_>>(),
+            [
+                (Some(0), "config + Atlas", true),
+                (Some(1), "local only", false),
+                (None, "Atlas only", false)
+            ]
+        );
+        // Add: typed fields, checked here, the whole list sent with the base it started from.
+        key(&mut a, &c, KeyCode::Char('a'));
+        typing(&mut a, &c, "vara-fm");
+        key(&mut a, &c, KeyCode::Down);
+        typing(&mut a, &c, "narrow");
+        key(&mut a, &c, KeyCode::Down);
+        typing(&mut a, &c, "145.05");
+        key(&mut a, &c, KeyCode::Enter);
+        assert!(a.form.is_none(), "{:?}", a.form);
+        let (m, p) = c
+            .borrow()
+            .iter()
+            .find(|(m, _)| m == "channels.set")
+            .cloned()
+            .unwrap();
+        assert_eq!(m, "channels.set");
+        assert_eq!(p["base"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            p["channels"][2],
+            json!({"modem": "vara-fm", "variant": "NARROW", "frequency_hz": 145_050_000})
+        );
+        // A bad row never leaves; a refusal keeps the form open with the reason.
+        c.borrow_mut().clear();
+        key(&mut a, &c, KeyCode::Char('a'));
+        typing(&mut a, &c, "mercury");
+        key(&mut a, &c, KeyCode::Down);
+        key(&mut a, &c, KeyCode::Down);
+        typing(&mut a, &c, "14.1");
+        key(&mut a, &c, KeyCode::Down);
+        typing(&mut a, &c, "public");
+        key(&mut a, &c, KeyCode::Enter);
+        assert!(
+            a.form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("MERCURY")
+        );
+        assert!(c.borrow().is_empty());
+        key(&mut a, &c, KeyCode::Esc);
+        key(&mut a, &c, KeyCode::Char('a'));
+        typing(&mut a, &c, "vara-hf");
+        key(&mut a, &c, KeyCode::Down);
+        key(&mut a, &c, KeyCode::Down);
+        typing(&mut a, &c, "28.120");
+        key(&mut a, &c, KeyCode::Enter);
+        assert!(
+            a.form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("changed since")
+        );
+        key(&mut a, &c, KeyCode::Esc);
+        // Edit row 1: prefilled.
+        key(&mut a, &c, KeyCode::Enter);
+        assert_eq!(
+            a.form.as_ref().unwrap().fields[..3],
+            ["ardop".to_string(), "500".into(), "7.101500".into()]
+        );
+        key(&mut a, &c, KeyCode::Esc);
+        // Delete asks first; an Atlas-only row can't be deleted here.
+        key(&mut a, &c, KeyCode::Down);
+        c.borrow_mut().clear();
+        key(&mut a, &c, KeyCode::Char('d'));
+        assert!(c.borrow().is_empty());
+        key(&mut a, &c, KeyCode::Char('y'));
+        let (_, p) = c
+            .borrow()
+            .iter()
+            .find(|(m, _)| m == "channels.set")
+            .cloned()
+            .unwrap();
+        assert_eq!(p["channels"].as_array().unwrap().len(), 1);
+        key(&mut a, &c, KeyCode::Down);
+        key(&mut a, &c, KeyCode::Char('d'));
+        assert!(a.msg.as_ref().unwrap().1.contains("Atlas only"));
+        // Push: preview, then y sends the diff it showed.
+        c.borrow_mut().clear();
+        key(&mut a, &c, KeyCode::Char('u'));
+        assert!(a.preview.is_some());
+        key(&mut a, &c, KeyCode::Char('y'));
+        let calls = c.borrow();
+        let push: Vec<_> = calls.iter().filter(|(m, _)| m == "channels.push").collect();
+        assert_eq!(push[0].1, json!({}));
+        assert_eq!(push[1].1["apply"], true);
+        assert_eq!(
+            push[1].1["diff"][1],
+            "+ 14.105000 MHz vara-hf 2300 (EMCOMM)  (from Atlas)"
+        );
+        assert!(a.msg.as_ref().unwrap().1.contains("1 added"));
     }
 
     /// At the minimum size each screen's essentials are still on it, keys included.

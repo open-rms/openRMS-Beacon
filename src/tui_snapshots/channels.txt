@@ -2,11 +2,13 @@
  openrms-beacon: Channels ──────────────────────────────────────────────────────────────────────────
 dial 7.101500 MHz
 detection: ardop: listening on 127.0.0.1:8515
+sync: pull: Atlas's channels are used, refreshed every 6 h
 N0CALL-10: Atlas says frequency_unlisted: the dial is not on a channel Atlas lists for this gateway.
-Add the channel on Atlas, or retune.
-  node         modem      frequency      host
-> N0CALL-10    ardop      7.101500 MHz   (default port)
-  N0CALL-10    vara       14.105000 MHz  127.0.0.1:8300
+Add the channel and push it to Atlas, or retune.
+  #  modem         frequency      code    host             from
+> 1  ardop 500     7.101500 MHz   PUBLIC  (default port)   config + Atlas
+  2  packet        145.010000 MHz PUBLIC  127.0.0.1:8001   local only
+  -  vara-hf 2300  14.105000 MHz  EMCOMM  (default port)   Atlas only
 
 
 
@@ -24,7 +26,5 @@ Add the channel on Atlas, or retune.
 
 
 
-
-
-
+Up/Down  a add  Enter edit  d delete  p pull  u push
 Tab/1-5 screens  r refresh  q quit

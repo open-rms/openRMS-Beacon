@@ -1,0 +1,30 @@
+ 1 Status │ 2 Channels │ 3 Log │ 4 Declare state │ 5 Config
+ openrms-beacon: Channels ──────────────────────────────────────────────────────────────────────────
+dial 7.101500 MHz
+detection: ardop: listening on 127.0.0.1:8515
+sync: pull: Atlas's channels are used, refreshed every 6 h
+N0CALL-10: Atlas says frequency_unlisted: the dial is not on a channel Atlas lists for this gateway.
+Add the channel and push it to Atlas, or retune.
+  #  modem         frequency      code    host             from
+> 1  ardop 500     7.101500 MHz   PUBLIC  (default port)   config + Atlas
+  2  packet        145.010000 MHz PUBLIC  127.0.0.1:8001   local only
+  -  vara-hf 2300  14.105000 MHz  EMCOMM  (default port)   Atlas only
+
+
+
+
+
+
+
+
+New channel
+        modem: vara_  vara-hf, vara-fm, ardop, packet, pactor, mercury, ...
+      variant:
+    frequency:
+ service code:
+         host:
+not saved: modem "vara" is not an Atlas modem id (packet, robust-packet, pactor, ardop, vara-hf,
+vara-fm, mercury, xara, data2g, aether-hf, whale, vardefm, modem73, ion-hf, freedata, other)
+
+Up/Down field  type to change  Backspace
+Enter saves  Esc cancels  Ctrl-C quits

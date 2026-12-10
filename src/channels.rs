@@ -33,6 +33,45 @@ fn same_key(c: &Channel, k: &Option<(u64, String, String)>) -> bool {
     k.is_some() && c.key() == *k
 }
 
+/// The editable fields of a channel as text: modem, variant, frequency (MHz), service code, host.
+pub fn fields(c: &Channel) -> [String; 5] {
+    [
+        c.modem.clone(),
+        c.variant.clone().unwrap_or_default(),
+        c.frequency_hz
+            .map(|f| format!("{}.{:06}", f / 1_000_000, f % 1_000_000))
+            .unwrap_or_default(),
+        c.service_code.clone().unwrap_or_default(),
+        c.host.clone().unwrap_or_default(),
+    ]
+}
+
+/// A channel from typed fields (CLI, TUI, GUI): empty means unset; the frequency takes MHz, kHz
+/// or Hz; fixed variants and service codes are capitalised; then the strict check.
+pub fn from_fields(f: &[String; 5]) -> Result<Channel, String> {
+    let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let modem = f[0].trim().to_ascii_lowercase();
+    let variant = opt(&f[1]).map(|v| {
+        let up = v.to_ascii_uppercase();
+        if crate::config::variants(&modem).contains(&up.as_str()) {
+            up
+        } else {
+            v
+        }
+    });
+    let c = Channel {
+        frequency_hz: opt(&f[2])
+            .map(|x| crate::config::parse_frequency(&x))
+            .transpose()?,
+        service_code: opt(&f[3]).map(|c| c.to_ascii_uppercase()),
+        host: opt(&f[4]),
+        modem,
+        variant,
+    };
+    c.check()?;
+    Ok(c)
+}
+
 pub fn describe(c: &Channel) -> String {
     format!(
         "{} {}{} ({})",

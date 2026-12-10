@@ -2,7 +2,7 @@
 //! view-model (`tui::App`), so both say the same things: a pure client of the control socket.
 //! Started by the tray as a child; closing it exits only the window.
 
-use crate::tui::{self, App, AtlasView, KEYS, STATES};
+use crate::tui::{self, App, AtlasView, FORM_HINTS, FORM_LABELS, KEYS, STATES};
 use eframe::egui::{self, Color32, RichText};
 use ratatui::style::Color;
 use ratatui::text::Line;
@@ -173,25 +173,144 @@ impl Gui {
         }
     }
 
-    fn channels(&self, ui: &mut egui::Ui) {
-        let (head, rows) = self.app.channels_view();
-        lines(ui, &head);
+    fn channels(&mut self, ui: &mut egui::Ui) {
+        let now = crate::unix_now();
+        lines(ui, &self.app.channels_view());
         ui.add_space(8.0);
+        let rows = self.app.channel_rows();
+        let busy = self.app.form.is_some() || self.app.preview.is_some();
+        let (mut edit, mut delete) = (None, None);
         egui::Grid::new("channels").striped(true).show(ui, |ui| {
-            for h in ["", "node", "modem", "frequency", "host"] {
+            for h in ["", "#", "modem", "frequency", "code", "host", "from", ""] {
                 ui.label(RichText::new(h).strong());
             }
             ui.end_row();
-            for (cur, cells) in rows {
+            for r in &rows {
                 // Words, not only highlight: "on the dial".
-                ui.label(if cur { "on the dial" } else { "" });
-                for c in cells {
+                ui.label(if r.current { "on the dial" } else { "" });
+                ui.label(r.index.map(|i| (i + 1).to_string()).unwrap_or_default());
+                for c in &r.cells {
                     let t = RichText::new(c);
-                    ui.label(if cur { t.strong() } else { t });
+                    ui.label(if r.current { t.strong() } else { t });
                 }
+                ui.horizontal(|ui| match r.index {
+                    Some(i) if !busy => {
+                        if ui.button("Edit").clicked() {
+                            edit = Some(i);
+                        }
+                        if ui.button("Delete").clicked() {
+                            delete = Some(i);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        ui.label("change it on Atlas, or pull it");
+                    }
+                });
                 ui.end_row();
             }
         });
+        if let Some(i) = edit {
+            self.app.form_open(Some(i));
+        }
+        if delete.is_some() {
+            self.app.chan_delete = delete;
+        }
+        if let Some(i) = self.app.chan_delete {
+            let what = self
+                .app
+                .config_channels()
+                .get(i)
+                .map(crate::channels::describe)
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Delete {what} from the config? (Atlas keeps its own list.)"
+                ));
+                if ui.button("Delete").clicked() {
+                    self.app.chan_delete = None;
+                    self.app.chan_remove(i, &mut req, now);
+                }
+                if ui.button("Keep").clicked() {
+                    self.app.chan_delete = None;
+                }
+            });
+        }
+        ui.add_space(8.0);
+        if let Some(f) = &mut self.app.form {
+            ui.label(
+                RichText::new(if f.index.is_some() {
+                    "Edit channel"
+                } else {
+                    "New channel"
+                })
+                .strong(),
+            );
+            egui::Grid::new("chanform").show(ui, |ui| {
+                for (i, l) in FORM_LABELS.iter().enumerate() {
+                    let name = ui.label(format!("{l}:"));
+                    // Screen readers name the box by its label.
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.fields[i])
+                            .hint_text(FORM_HINTS[i])
+                            .desired_width(320.0),
+                    )
+                    .labelled_by(name.id);
+                    ui.end_row();
+                }
+            });
+            if let Some(e) = &f.error {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Not saved: {e}"));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    self.app.form_save(&mut req, now);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.app.form = None;
+                }
+            });
+        } else if let Some((m, diff)) = self.app.preview.clone() {
+            ui.label(
+                RichText::new(if m == "channels.pull" {
+                    "Pull from Atlas into the config:"
+                } else {
+                    "Push the config's channels to Atlas:"
+                })
+                .strong(),
+            );
+            for l in diff.as_array().into_iter().flatten() {
+                ui.monospace(l.as_str().unwrap_or_default());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Apply").clicked() {
+                    self.app.preview_apply(&mut req, now);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.app.preview = None;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if ui.button("Add channel").clicked() {
+                    self.app.form_open(None);
+                }
+                if ui
+                    .button("Pull from Atlas...")
+                    .on_hover_text("shows what would change first")
+                    .clicked()
+                {
+                    self.app.preview_ask("channels.pull", &mut req);
+                }
+                if ui
+                    .button("Push to Atlas...")
+                    .on_hover_text("shows what would change first")
+                    .clicked()
+                {
+                    self.app.preview_ask("channels.push", &mut req);
+                }
+            });
+        }
     }
 
     fn log(&self, ui: &mut egui::Ui) {
@@ -525,7 +644,7 @@ mod tests {
             "reporting": {"frequency": true}, "rig": {"frequencyHz": 7_101_500},
             "detect": {"enabled": false},
             "nodes": [{"callsign": "N0CALL-10", "lastHeartbeat": {"ok": false, "error": "timeout", "warnings": []},
-                        "channels": [{"modem": "ardop", "frequencyHz": 7_101_500, "current": true}]}],
+                        "channels": [{"modem": "ardop", "frequencyHz": 7_101_500, "current": true, "origin": "atlas"}]}],
         }));
         let st: Vec<_> = a.status_lines().iter().map(line_view).collect();
         assert!(
@@ -533,19 +652,14 @@ mod tests {
                 .any(|(t, tone)| t.contains("FAILED") && *tone == Tone::Bad),
             "{st:?}"
         );
-        let (head, rows) = a.channels_view();
+        let head = a.channels_view();
         assert_eq!(line_view(&head[0]).0, "dial 7.101500 MHz");
+        let rows = a.channel_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].current && rows[0].index.is_none(), "{rows:?}");
         assert_eq!(
-            rows,
-            [(
-                true,
-                [
-                    "N0CALL-10".into(),
-                    "ardop".into(),
-                    "7.101500 MHz".into(),
-                    "(default port)".into()
-                ]
-            )]
+            rows[0].cells[..2],
+            ["ardop".to_string(), "7.101500 MHz".into()]
         );
     }
 }

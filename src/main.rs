@@ -943,7 +943,6 @@ fn channels_cmd(cli: Option<PathBuf>, cmd: ChannelsCmd) -> Result<()> {
                 ..Default::default()
             };
             apply_args(&mut c, a)?;
-            c.check().map_err(anyhow::Error::msg)?;
             let mut list = rows.clone();
             list.push(c);
             save(list)
@@ -952,7 +951,6 @@ fn channels_cmd(cli: Option<PathBuf>, cmd: ChannelsCmd) -> Result<()> {
             let i = pick(n)?;
             let mut list = rows.clone();
             apply_args(&mut list[i], args)?;
-            list[i].check().map_err(anyhow::Error::msg)?;
             save(list)
         }
         ChannelsCmd::Remove { n } => {
@@ -999,33 +997,18 @@ fn channels_cmd(cli: Option<PathBuf>, cmd: ChannelsCmd) -> Result<()> {
     }
 }
 
-/// Fill a channel from the add/edit flags; `-` clears an optional field.
+/// Fill a channel from the add/edit flags (`-` clears an optional field), then check it.
 fn apply_args(c: &mut config::Channel, a: ChanArgs) -> Result<()> {
-    let opt = |v: String| (v != "-").then_some(v);
-    if let Some(m) = a.modem {
-        c.modem = m.trim().to_ascii_lowercase();
+    let mut f = channels::fields(c);
+    for (slot, v) in f
+        .iter_mut()
+        .zip([a.modem, a.variant, a.frequency, a.service_code, a.host])
+    {
+        if let Some(v) = v {
+            *slot = if v == "-" { String::new() } else { v };
+        }
     }
-    if let Some(v) = a.variant {
-        // Fixed lists are capitals (NARROW, 2000 FM); free text stays as typed.
-        let up = v.trim().to_ascii_uppercase();
-        c.variant = opt(if config::variants(&c.modem).contains(&up.as_str()) {
-            up
-        } else {
-            v.trim().into()
-        });
-    }
-    if let Some(f) = a.frequency {
-        c.frequency_hz = opt(f)
-            .map(|f| config::parse_frequency(&f))
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
-    }
-    if let Some(s) = a.service_code {
-        c.service_code = opt(s.trim().to_ascii_uppercase());
-    }
-    if let Some(h) = a.host {
-        c.host = opt(h.trim().to_string());
-    }
+    *c = channels::from_fields(&f).map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
