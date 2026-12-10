@@ -974,3 +974,231 @@ fn tui_declare_form_end_to_end() {
         false
     );
 }
+
+// ------------------------------------------------------------------ channels and Atlas sync
+
+fn atlas_channels(atlas: &MockAtlas, i: usize) -> Vec<Value> {
+    atlas.gateways.lock().unwrap()["gateways"][i]["channels"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn channel_puts(atlas: &MockAtlas) -> Vec<mock::Req> {
+    atlas
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.ends_with("/channels"))
+        .cloned()
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn channels_edit_pull_and_push_over_the_socket() {
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    let d = Daemon::start("chan", &atlas, &rig);
+    let file =
+        || Config::parse(&std::fs::read_to_string(d.dir.join("beacon.toml")).unwrap()).unwrap();
+    let base = serde_json::to_value(&file().node[0].channel).unwrap();
+    let ardop = json!({"modem": "ardop", "variant": "500", "frequency_hz": 3_585_000, "host": "127.0.0.1:8515"});
+    let mut list = base.as_array().unwrap().clone();
+    list.push(ardop.clone());
+    let r = d.ok("channels.set", json!({"channels": list, "base": base}));
+    assert!(r["reload"]["reloaded"].is_string(), "{r}");
+    assert_eq!(file().node[0].channel.len(), 2);
+    // A stale base, a bad row: refused, nothing written.
+    let refuse = |m: &str, p: Value| {
+        let line = d.raw(m, p);
+        assert!(line.contains("\"ok\":false"), "{line}");
+        line
+    };
+    assert!(
+        refuse("channels.set", json!({"channels": [], "base": base})).contains("changed since")
+    );
+    assert!(refuse("channels.set", json!({"channels": [{"modem": "mercury", "frequency_hz": 7_000_000, "service_code": "PUBLIC"}]})).contains("names the modem"));
+    assert_eq!(file().node[0].channel.len(), 2);
+
+    // Pull: preview changes nothing; apply adds Atlas's row and keeps ours.
+    let p = d.ok("channels.pull", json!({}));
+    assert_eq!(p["changed"], true);
+    let diff: Vec<&str> = p["diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        diff.contains(&"= 7.101500 MHz vara-hf (PUBLIC)"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.contains(&"+ 14.105000 MHz vara-hf 2300 (EMCOMM)  (from Atlas)"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.contains(&"local 3.585000 MHz ardop 500 (PUBLIC)  (not on Atlas; kept)"),
+        "{diff:?}"
+    );
+    assert_eq!(file().node[0].channel.len(), 2);
+    d.ok("channels.pull", json!({"apply": true}));
+    let after = file().node[0].channel.clone();
+    assert_eq!(after.len(), 3);
+    assert_eq!(
+        after[1].host.as_deref(),
+        Some("127.0.0.1:8515"),
+        "local row kept whole"
+    );
+    assert_eq!(d.ok("channels.pull", json!({}))["changed"], false);
+
+    // Push: Atlas gets our local row; its own rows come back whole; nothing removed.
+    let pre = d.ok("channels.push", json!({}));
+    assert_eq!(pre["changed"], true, "{pre}");
+    assert!(channel_puts(&atlas).is_empty(), "a preview sends nothing");
+    // Atlas changed after the preview: refused.
+    atlas.gateways.lock().unwrap()["gateways"][0]["channels"][0]["serviceCode"] = json!("EMCOMM");
+    assert!(
+        refuse("channels.push", json!({"apply": true, "diff": pre["diff"]}))
+            .contains("changed since")
+    );
+    atlas.gateways.lock().unwrap()["gateways"][0]["channels"][0]["serviceCode"] = json!("PUBLIC");
+    let r = d.ok("channels.push", json!({"apply": true, "diff": pre["diff"]}));
+    assert_eq!(r["result"]["added"], 1, "{r}");
+    assert_eq!(r["result"]["removed"], 0);
+    let put = channel_puts(&atlas).pop().unwrap();
+    assert_eq!(put.method, "PUT");
+    assert!(
+        !put.body.contains("host") && !put.body.contains("8515"),
+        "host never leaves: {}",
+        put.body
+    );
+    let now = atlas_channels(&atlas, 0);
+    assert_eq!(now.len(), 3);
+    assert_eq!(now[0]["id"], "c1", "ids kept");
+    assert_eq!(now[0]["notes"], "set on the website", "fields kept");
+    // Round trip: nothing more to send, and nothing is sent.
+    let again = d.ok("channels.push", json!({"apply": true}));
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(channel_puts(&atlas).len(), 1);
+    std::fs::remove_dir_all(&d.dir).unwrap();
+}
+
+fn winlink_beacon(atlas: &MockAtlas, sync: &str) -> Beacon {
+    let id = "11111111-2222-3333-4444-555555555555";
+    let toml = format!(
+        "[atlas]\nurl = \"{}\"\n[beacon]\nsync_channels = \"{sync}\"\n[[node]]\ncallsign = \"N0CALL-11\"\nid = \"{id}\"\n\
+         [[node.channel]]\nmodem = \"vara-hf\"\nfrequency_hz = 7101500\n",
+        atlas.url
+    );
+    Beacon::new(
+        Config::parse(&toml).unwrap(),
+        Client::new(&atlas.url, KEY.into()),
+        vec![id.into()],
+    )
+}
+
+#[test]
+fn winlink_listings_are_pulled_never_pushed() {
+    let atlas = MockAtlas::start(&mock::gateways_json());
+    let mut b = winlink_beacon(&atlas, "off");
+    let e = b
+        .call("channels.push", &json!({"apply": true}))
+        .unwrap_err();
+    assert!(e.contains("claimed Winlink listing"), "{e}");
+    assert!(channel_puts(&atlas).is_empty(), "refused before sending");
+    // If Atlas says read-only only on the PUT (409), that is explained too.
+    atlas.gateways.lock().unwrap()["gateways"][1]["channelsReadOnly"] = json!(false);
+    let e = b
+        .call("channels.push", &json!({"apply": true}))
+        .unwrap_err();
+    assert!(e.contains("Winlink listing"), "{e}");
+    assert_eq!(channel_puts(&atlas).len(), 1);
+    assert_eq!(atlas_channels(&atlas, 1).len(), 1, "unchanged");
+    // sync push on it stops (and says why) without retrying.
+    atlas.gateways.lock().unwrap()["gateways"][1]["channelsReadOnly"] = json!(true);
+    let mut b = winlink_beacon(&atlas, "push");
+    let t = Instant::now();
+    b.tick(t);
+    b.tick(t + s(7 * 3600));
+    assert_eq!(channel_puts(&atlas).len(), 1, "no PUT");
+    let st = b.status();
+    assert!(
+        st["nodes"][0]["syncStopped"]
+            .as_str()
+            .unwrap()
+            .contains("Winlink"),
+        "{st}"
+    );
+    // sync pull: Winlink's channels are used for matching.
+    let mut b = winlink_beacon(&atlas, "pull");
+    b.tick(t);
+    let ch = &b.status()["nodes"][0]["channels"];
+    assert_eq!(ch[0]["frequencyHz"], 3_585_000);
+    assert_eq!(ch[0]["origin"], "atlas");
+    assert_eq!(ch[1]["origin"], "local");
+    assert_eq!(b.status()["nodes"][0]["channelsReadOnly"], true);
+}
+
+#[test]
+fn sync_pull_feeds_matching_and_survives_a_failed_fetch() {
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(14_106_000),
+    );
+    let local = "[[node.channel]]\nmodem = \"vara-hf\"\nfrequency_hz = 7101500\nhost = \"127.0.0.1:8300\"\n\
+                 [[node.channel]]\nmodem = \"ardop\"\nfrequency_hz = 3585000\n";
+    let mut b = beacon(&rig, &atlas, true, local);
+    // Without sync the 14.106 MHz dial matches nothing.
+    let t = Instant::now();
+    b.tick(t);
+    assert!(body(&atlas.beats()[0]).get("currentModem").is_none());
+    b.cfg.beacon.sync_channels = crate::config::Sync::Pull;
+    b.tick(t + s(200));
+    let beat = body(atlas.beats().last().unwrap());
+    assert_eq!(beat["currentModem"], "vara-hf", "{beat}");
+    let st = b.status();
+    let ch = st["nodes"][0]["channels"].as_array().unwrap().clone();
+    let o: Vec<_> = ch
+        .iter()
+        .map(|c| {
+            (
+                c["frequencyHz"].as_u64().unwrap(),
+                c["origin"].as_str().unwrap(),
+                c["current"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        o,
+        [
+            (7_101_500, "both", false),
+            (14_105_000, "atlas", true),
+            (3_585_000, "local", false)
+        ]
+    );
+    assert_eq!(ch[0]["host"], "127.0.0.1:8300");
+    let gets = |a: &MockAtlas| {
+        a.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count()
+    };
+    let n = gets(&atlas);
+    b.tick(t + s(400));
+    assert_eq!(gets(&atlas), n, "not again before sync_every_h");
+    // Atlas answers garbage at the next sync: the last good list stays.
+    *atlas.gateways.lock().unwrap() = json!(null);
+    b.tick(t + s(7 * 3600));
+    assert_eq!(gets(&atlas), n + 1);
+    assert_eq!(
+        b.status()["nodes"][0]["channels"].as_array().unwrap().len(),
+        3
+    );
+}

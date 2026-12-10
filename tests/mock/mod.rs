@@ -67,6 +67,73 @@ pub struct MockAtlas {
     pub beat_replies: Arc<Mutex<VecDeque<Reply>>>,
     /// Replies for PUT/DELETE .../state, used in order; when empty, the normal answer.
     pub state_replies: Arc<Mutex<VecDeque<Reply>>>,
+    /// What GET /me/gateways returns; PUT .../channels changes it like Atlas does.
+    pub gateways: Arc<Mutex<serde_json::Value>>,
+}
+
+/// PUT .../channels as Atlas does it (channelsync.ts): merge on (frequency, modem, variant),
+/// keep matching ids, delete what the body leaves out; 409 on a Winlink listing.
+fn put_channels(gws: &mut serde_json::Value, path: &str, body: &str) -> Reply {
+    use serde_json::{Value, json};
+    let id = path
+        .trim_start_matches("/api/v1/me/gateways/")
+        .trim_end_matches("/channels");
+    let Some(g) = gws["gateways"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["id"] == id)
+    else {
+        return reply(404, r#"{"error":"not_found"}"#);
+    };
+    if g["source"] == "winlink" {
+        return reply(
+            409,
+            r#"{"error":"This is a Winlink listing: its channels come from Winlink's own list"}"#,
+        );
+    }
+    let b: Value = serde_json::from_str(body).unwrap_or_default();
+    let rows = b["channels"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() || rows.len() > 64 {
+        return reply(400, r#"{"error":"invalid channels"}"#);
+    }
+    let key = |c: &Value| {
+        (
+            c["frequencyHz"].as_u64(),
+            c["modem"].as_str().map(String::from),
+            c["variant"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    let old = g["channels"].as_array().cloned().unwrap_or_default();
+    let (mut added, mut updated, mut unchanged) = (0, 0, 0);
+    let mut out = Vec::new();
+    for (n, r) in rows.iter().enumerate() {
+        if rows[..n].iter().any(|o| key(o) == key(r)) {
+            return reply(400, r#"{"error":"channel is listed twice"}"#);
+        }
+        let mut row = r.clone();
+        row["serviceCode"] = json!(r["serviceCode"].as_str().unwrap_or("PUBLIC"));
+        match old.iter().find(|o| key(o) == key(r)) {
+            Some(o) => {
+                row["id"] = o["id"].clone();
+                let same = ["serviceCode", "notes", "extraServiceCodes", "antenna"]
+                    .iter()
+                    .all(|k| o[k] == row[k]);
+                if same { unchanged += 1 } else { updated += 1 }
+            }
+            None => {
+                row["id"] = json!(format!("ch-{n}-{}", r["frequencyHz"]));
+                added += 1;
+            }
+        }
+        out.push(row);
+    }
+    let removed = old
+        .iter()
+        .filter(|o| !rows.iter().any(|r| key(r) == key(o)))
+        .count();
+    g["channels"] = json!(out);
+    reply(200, &json!({"added": added, "updated": updated, "removed": removed, "unchanged": unchanged, "channels": out}).to_string())
 }
 
 pub fn reply(status: u16, body: &str) -> Reply {
@@ -138,14 +205,19 @@ impl MockAtlas {
     pub fn start(gateways_json: &str) -> MockAtlas {
         let beat_replies = Arc::new(Mutex::new(VecDeque::new()));
         let state_replies = Arc::new(Mutex::new(VecDeque::<Reply>::new()));
+        let gateways = Arc::new(Mutex::new(
+            serde_json::from_str::<serde_json::Value>(gateways_json).unwrap(),
+        ));
         let (replies, gws, sr) = (
             beat_replies.clone(),
-            gateways_json.to_string(),
+            gateways.clone(),
             state_replies.clone(),
         );
         let (url, requests) = serve(move |r| {
             if r.method == "GET" && r.path == "/api/v1/me/gateways" {
-                reply(200, &gws)
+                reply(200, &gws.lock().unwrap().to_string())
+            } else if r.method == "PUT" && r.path.ends_with("/channels") {
+                put_channels(&mut gws.lock().unwrap(), &r.path, &r.body)
             } else if let Some(x) = r
                 .path
                 .ends_with("/state")
@@ -177,6 +249,7 @@ impl MockAtlas {
             requests,
             beat_replies,
             state_replies,
+            gateways,
         }
     }
 
@@ -195,8 +268,11 @@ pub const GW_ID: &str = "0b9b3c8e-1f0a-4d6e-9a43-5c1b2d3e4f50";
 
 pub fn gateways_json() -> String {
     format!(
-        r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false,"status":"online","declared":null}},
-        {{"id":"11111111-2222-3333-4444-555555555555","source":"winlink","callsign":"N0CALL-11","channelsReadOnly":true}}]}}"#
+        r#"{{"gateways":[{{"id":"{GW_ID}","source":"openrms","callsign":"N0CALL-10","channelsReadOnly":false,"status":"online","declared":null,
+          "channels":[{{"id":"c1","frequencyHz":7101500,"band":"40m","modem":"vara-hf","modemLabel":"VARA HF","variant":null,"serviceCode":"PUBLIC","extraServiceCodes":[],"notes":"set on the website","antenna":"dipole","operatingHours":"00-23","baud":"0"}},
+                      {{"id":"c2","frequencyHz":14105000,"band":"20m","modem":"vara-hf","variant":"2300","serviceCode":"EMCOMM","extraServiceCodes":[],"notes":"","operatingHours":"00-23","baud":"0"}}]}},
+        {{"id":"11111111-2222-3333-4444-555555555555","source":"winlink","callsign":"N0CALL-11","channelsReadOnly":true,
+          "channels":[{{"id":"w1","frequencyHz":3585000,"modem":"ardop","variant":"500","serviceCode":"PUBLIC"}}]}}]}}"#
     )
 }
 

@@ -647,3 +647,73 @@ fn install_sh_verifies_the_checksum_then_installs() {
     assert!(bin.join("openrms-beacon").exists());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn channels_without_a_running_beacon() {
+    let (atlas, rig) = (
+        MockAtlas::start(&mock::gateways_json()),
+        FakeRig::start(7_101_500),
+    );
+    let cfg = setup("channels", &atlas, &rig, "");
+    let run = |args: &[&str]| {
+        let out = beacon(&cfg, "channels").args(args).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    let (ok, out) = run(&[
+        "add",
+        "--modem",
+        "vara-fm",
+        "--variant",
+        "narrow",
+        "--frequency",
+        "145.05",
+    ]);
+    assert!(ok, "{out}");
+    let (ok, out) = run(&[
+        "add",
+        "--modem",
+        "mercury",
+        "--frequency",
+        "14.1",
+        "--service-code",
+        "public",
+    ]);
+    assert!(!ok && out.contains("MERCURY"), "{out}");
+    let (_, out) = run(&["list"]);
+    assert!(
+        out.contains("  2  145.050000 MHz vara-fm NARROW (PUBLIC)"),
+        "{out}"
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("variant = \"NARROW\""), "{text}");
+    // Pull with the key, no beacon: a diff only, nothing written, no PUT.
+    let (ok, out) = run(&["pull"]);
+    assert!(
+        ok && out.contains("+ 14.105000 MHz vara-hf 2300 (EMCOMM)") && out.contains("--yes"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
+    let (ok, out) = run(&["push"]);
+    assert!(
+        ok && out.contains("+ 145.050000 MHz vara-fm NARROW"),
+        "{out}"
+    );
+    assert!(
+        atlas
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.method == "GET")
+    );
+    let (ok, out) = run(&["remove", "9"]);
+    assert!(!ok && out.contains("no channel 9"), "{out}");
+    let (ok, out) = run(&["remove", "2"]);
+    assert!(ok, "{out}");
+    std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
+}
