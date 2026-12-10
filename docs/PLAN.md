@@ -252,13 +252,21 @@ declare, config set/save), so both say the same things.
   run from the installed copy, the folder goes a few seconds after exit (detached `cmd /c`).
 - enable/disable = start type auto/demand (admin; a running service keeps running). The tray
   starts/stops directly and asks UAC for "Start on boot" (runs our own `service enable|disable`
-  elevated). The tray's HKCU Run autostart is unchanged. The window's sign-in can write the
+  elevated). With the desktop build, `service install` starts the tray at login for every user (HKLM Run,
+  decided: the elevating account may not be the desktop user); a user's "Start tray at login" off
+  sets `HKCU\Software\openrms-beacon\TrayAtLogin=0` and the tray started by that entry exits.
+  Without a service install the tray's own toggle is HKCU Run as before. The window's sign-in can write the
   service's key only when elevated.
 - `install.ps1`: self-elevating; download + sha256sums.txt check, or `-FromFile`; machine PATH
   (unexpanded, REG_EXPAND_SZ); then `service install --yes`. `-KeyFromEnv` only when already
   elevated (UAC starts a fresh environment; never argv). CI: PSScriptAnalyzer (advisory) and a
   non-blocking `windows-service` job that installs, controls and purges the real service against
   a Python mock Atlas.
+- **Round 2 (CI run 48494505319):** a re-install cost the service its key ("Access is denied"): the
+  private folder's grant ran with /T, pushing folder entries onto the key file. Now folder ACLs
+  never recurse; the key gets `icacls /reset` plus an explicit LocalService grant. The ACL probe
+  came back empty because Windows PowerShell inherited PowerShell 7's PSModulePath; it runs
+  without it now. The SDDL constants matched what Windows reports.
 - **Only verifiable on a real machine:** the LocalService service reaching rigctld/VARA running in
   a user session (should work: loopback TCP crosses sessions), the tray in the overflow area,
   SmartScreen/Defender on the unsigned exe, and UAC prompts from the tray and install.ps1.

@@ -239,6 +239,39 @@ fn autostart_paths() -> (PathBuf, PathBuf) {
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_VALUE: &str = "openrms-beacon-tray";
+/// `service install` starts the tray for every user (HKLM Run); a user turns that off for
+/// themselves with this value (0), like Linux's Hidden=true.
+#[cfg(windows)]
+const OPT_KEY: &str = r"HKCU\Software\openrms-beacon";
+#[cfg(windows)]
+const OPT_VALUE: &str = "TrayAtLogin";
+
+#[cfg(windows)]
+fn reg_ok(args: &[&str]) -> bool {
+    no_window(&mut Command::new("reg"))
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// (this user's Run entry, the machine's, this user opted out of the machine's).
+#[cfg(windows)]
+fn win_login_state() -> (bool, bool, bool) {
+    (
+        reg_ok(&["query", RUN_KEY, "/v", RUN_VALUE]),
+        reg_ok(&["query", crate::winplan::RUN_KEY, "/v", RUN_VALUE]),
+        reg_ok(&["query", OPT_KEY, "/v", OPT_VALUE]),
+    )
+}
+
+/// Started by the machine-wide entry for a user who turned it off: don't stay.
+#[cfg(windows)]
+fn opted_out() -> bool {
+    let (user, machine, opt_out) = win_login_state();
+    machine && opt_out && !user
+}
 
 fn login_get() -> bool {
     #[cfg(target_os = "linux")]
@@ -251,12 +284,8 @@ fn login_get() -> bool {
     }
     #[cfg(windows)]
     {
-        no_window(&mut Command::new("reg"))
-            .args(["query", RUN_KEY, "/v", RUN_VALUE])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let (user, machine, opt_out) = win_login_state();
+        user || (machine && !opt_out)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     false
@@ -281,21 +310,36 @@ fn login_set(want: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let cmd = format!("\"{}\" tray --autostart", bin.display());
-        let args: Vec<&str> = if want {
-            vec![
+        let (_, machine, _) = win_login_state();
+        // shortcut: a user entry from before a machine-wide install still starts a second
+        // tray; turning it off here removes it.
+        let ok = match (want, machine) {
+            (true, true) => {
+                reg_ok(&["delete", OPT_KEY, "/v", OPT_VALUE, "/f"]);
+                true
+            }
+            (true, false) => reg_ok(&[
                 "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmd, "/f",
-            ]
-        } else {
-            vec!["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]
+            ]),
+            (false, m) => {
+                reg_ok(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
+                !m || reg_ok(&[
+                    "add",
+                    OPT_KEY,
+                    "/v",
+                    OPT_VALUE,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ])
+            }
         };
-        let st = no_window(&mut Command::new("reg"))
-            .args(args)
-            .stdout(Stdio::null())
-            .status()?;
-        if st.success() || !want {
+        if ok {
             Ok(())
         } else {
-            Err(std::io::Error::other(format!("reg exited with {st}")))
+            Err(std::io::Error::other("reg failed"))
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -564,6 +608,10 @@ pub fn watcher_present() -> bool {
 /// `autostart`: started at login (the autostart entry passes --autostart). Then a desktop
 /// without a tray gets nothing at all, rather than a window at every login.
 pub fn run(cli: Option<PathBuf>, autostart: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if autostart && opted_out() {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         // At login the panel may register its watcher a little after we start.

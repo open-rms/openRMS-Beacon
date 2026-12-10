@@ -155,7 +155,13 @@ fn wait_for(want: bool, secs: u64) -> bool {
 
 /// stdout of a command that succeeded.
 fn output(cmd: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(cmd).args(args).output().ok()?;
+    // Started from PowerShell 7, Windows PowerShell inherits a PSModulePath it can't load
+    // Get-Acl from (the ACL probe came back empty in CI): let it use its own.
+    let o = Command::new(cmd)
+        .args(args)
+        .env_remove("PSModulePath")
+        .output()
+        .ok()?;
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -207,10 +213,7 @@ impl crate::winplan::System for Windows {
             bin_path: bin_path(),
             data_sddl: sddl_of(&l.data),
             private_sddl: sddl_of(&l.private),
-            tray_run: reg_value(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "openrms-beacon-tray",
-            ),
+            tray_run: reg_value(crate::winplan::RUN_KEY, "openrms-beacon-tray"),
             on_path: path
                 .split(';')
                 .any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(&bin_dir)),

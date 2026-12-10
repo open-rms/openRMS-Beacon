@@ -36,6 +36,12 @@ try {
     Write-Output $again
     $j = $again | ConvertFrom-Json
     Check ($LASTEXITCODE -eq 0 -and -not $j.changed) "second install changes nothing (exit $LASTEXITCODE)"
+    Write-Output "probe: $($j.probe | ConvertTo-Json -Compress)"
+    # The service must still read its key after a re-install (it lost it in round 1).
+    $n = Beats
+    & $Exe service restart; Check ($LASTEXITCODE -eq 0) "restart after the second install"
+    Check (Wait-Until { (Beats) -gt $n } 30) "heartbeat after the second install (key still readable)"
+    Write-Output "key ACL: $((Get-Acl (Join-Path $data 'private\key')).Sddl)"
 
     $st = & $bin service status --json | ConvertFrom-Json
     Check ($LASTEXITCODE -eq 0 -and $st.active -and $st.enabled) "service status: running, starts at boot"
@@ -79,7 +85,7 @@ try {
     Check ($LASTEXITCODE -eq 1060) "service deleted (sc.exe 1060)"
     $mpath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     Check ($mpath -notlike "*$env:ProgramFiles\$name*") "PATH entry removed"
-    $run = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
+    $run = Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
     Check (-not $run."openrms-beacon-tray") "no tray autostart left"
 } catch {
     Write-Output "FAIL  $_"

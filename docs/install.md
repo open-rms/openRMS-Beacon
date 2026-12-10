@@ -98,6 +98,9 @@ user can change the beacon's settings (not `atlas.url` or the key file) and decl
 state. The key itself is never reachable through the control channel. Changing "start at boot"
 (`service enable|disable`) needs an administrator.
 
+With the desktop build, the tray starts at login for every user (`--no-gui-autostart` skips
+that); each user can turn it off for themselves in the tray.
+
 `service start|stop|restart|enable|disable|status` and `service uninstall [--purge]` work as on
 Linux. `--purge` also removes config, key, logs, the program and its PATH entry.
 

@@ -110,7 +110,7 @@ pub struct Probe {
     /// `Get-Acl` SDDL of the data and private folders (None: not there, or a fake root).
     pub data_sddl: Option<String>,
     pub private_sddl: Option<String>,
-    /// HKCU Run value for the tray.
+    /// HKLM Run value for the tray.
     pub tray_run: Option<String>,
     /// The program folder is on the machine PATH (install.ps1 puts it there).
     pub on_path: bool,
@@ -145,12 +145,15 @@ fn sc(a: &[&str]) -> Step {
     Step::Run(v)
 }
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+/// The tray at login for every user (each may turn it off for themselves in the tray).
+pub const RUN_KEY: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "openrms-beacon-tray";
 
 /// The ACL steps: the private folder first (protected, no Users, so nothing below can make
 /// the key readable even for a moment), then the data folder itself, owner Administrators,
-/// explicit entries reset, inheritance cut, our grants. Files in it inherit them.
+/// explicit entries reset, inheritance cut, our grants. Files in them inherit; folders only
+/// (no /T): folder grants with (OI)(CI) pushed onto a file cost the service its key (CI run
+/// 48494505319). The key gets `key_acl_steps`.
 pub fn acl_steps(l: &Layout) -> Vec<Step> {
     let d = l.data.display().to_string();
     let p = l.private.display().to_string();
@@ -167,7 +170,6 @@ pub fn acl_steps(l: &Layout) -> Vec<Step> {
             &service,
             "/remove:g",
             USERS,
-            "/T",
             "/C",
             "/Q",
         ])),
@@ -182,6 +184,23 @@ pub fn acl_steps(l: &Layout) -> Vec<Step> {
             &full(ADMINS),
             &service,
             &format!("{USERS}:(OI)(CI)RX"),
+            "/C",
+            "/Q",
+        ])),
+    ]
+}
+
+/// The key file: inherit the private folder's entries again, plus LocalService explicitly
+/// (it reads and renews it; the installer's account created it).
+pub fn key_acl_steps(key: &Path) -> Vec<Step> {
+    let k = key.display().to_string();
+    vec![
+        Step::Run(argv(&["icacls", &k, "/reset", "/C", "/Q"])),
+        Step::Run(argv(&[
+            "icacls",
+            &k,
+            "/grant",
+            &format!("{LOCAL_SERVICE}:M"),
             "/C",
             "/Q",
         ])),
@@ -331,6 +350,10 @@ pub fn plan_install(
         ));
     }
 
+    if key_changed || (!acl_ok && f.key == "present") {
+        steps.extend(key_acl_steps(&key_path));
+    }
+
     let start = if o.no_enable { "demand" } else { "auto" };
     let bin_path = l.bin_path();
     if !p.installed {
@@ -374,7 +397,7 @@ pub fn plan_install(
         f.notes
             .push("--no-gui-autostart: the tray does not start at login".into());
     } else if p.tray_run.as_deref() != Some(l.tray_cmd().as_str()) {
-        // The same value the tray's "Start tray at login" sets, for the user installing.
+        // Machine-wide: the installing (elevated) account may not be the desktop user.
         steps.push(Step::Run(argv(&[
             "reg",
             "add",
@@ -867,6 +890,12 @@ mod tests {
             .unwrap();
         assert!(!private.contains("S-1-5-32-545:"), "{private}");
         assert!(private.contains("/remove:g *S-1-5-32-545"));
+        assert!(
+            r.iter()
+                .filter(|c| c.contains("/grant"))
+                .all(|c| !c.contains("/T")),
+            "folder grants never recurse onto files"
+        );
         assert_eq!(f.key, "missing");
         assert!(
             !r.iter().any(|c| c.contains("sc.exe start")),
@@ -1077,6 +1106,17 @@ mod tests {
         let never = |_: &Step| -> Result<(), String> { panic!("no commands under a fake root") };
         let (steps, f) = plan_install(&o, &l, &Probe::default(), b"exe").unwrap();
         assert_eq!(f.key, "present");
+        // The key's own ACL after it is written: inherit, plus LocalService explicitly.
+        let kw = steps
+            .iter()
+            .position(|s| matches!(s, Step::Write { secret: true, .. }))
+            .unwrap();
+        let after = runs(&steps[kw..]);
+        assert_eq!(after[0], format!("icacls {} /reset /C /Q", l.key.display()));
+        assert_eq!(
+            after[1],
+            format!("icacls {} /grant *S-1-5-19:M /C /Q", l.key.display())
+        );
         let r = execute(&steps, &l, false, &never);
         assert!(r.ok && r.changed, "{:?}", r.errors);
         assert_eq!(
