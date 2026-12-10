@@ -328,8 +328,8 @@ Aktive Verbindungen
     fn ch(modem: &str, host: Option<&str>) -> Channel {
         Channel {
             modem: modem.into(),
-            frequency_hz: None,
             host: host.map(String::from),
+            ..Default::default()
         }
     }
 

@@ -26,6 +26,9 @@ pub const METHODS: &[&str] = &[
     "state.get",
     "state.set",
     "state.clear",
+    "channels.set",
+    "channels.pull",
+    "channels.push",
 ];
 
 /// A method the main loop must run (it owns the key and the gateway ids).
@@ -59,7 +62,7 @@ impl Ctl {
         .to_string()
     }
 
-    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String> {
+    pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "status" => Ok(self
                 .snapshot
@@ -79,7 +82,11 @@ impl Ctl {
                 let (ok, lines) = crate::check_lines(&self.cfg_path);
                 Ok(json!({"ok": ok, "lines": lines}))
             }
-            "reload" | "state.get" | "state.set" | "state.clear" => self.call(method, params),
+            "channels.set" => self.channels_set(params),
+            "channels.pull" => self.channels_pull(params),
+            "reload" | "state.get" | "state.set" | "state.clear" | "channels.push" => {
+                self.call(method, params)
+            }
             _ => Err(format!(
                 "unknown method {method:?}; known: {}",
                 METHODS.join(", ")
@@ -104,14 +111,62 @@ impl Ctl {
         } else {
             return Err("config.set needs params.set (dotted keys) or params.toml".into());
         };
-        Config::parse(&new).map_err(|e| format!("{e:#}"))?;
-        config::write_atomic(&self.cfg_path, &new).map_err(|e| format!("{e:#}"))?;
+        self.write_reload(&new)
+    }
+
+    /// Validate, write atomically (.bak kept) and reload; the config.set tail.
+    fn write_reload(&self, new: &str) -> Result<Value, String> {
+        Config::parse(new).map_err(|e| format!("{e:#}"))?;
+        config::write_atomic(&self.cfg_path, new).map_err(|e| format!("{e:#}"))?;
         let reload = self.call("reload", &Value::Null);
         Ok(json!({
             "written": self.cfg_path.display().to_string(),
             "backup": self.cfg_path.with_extension("toml.bak").display().to_string(),
             "reload": match reload { Ok(v) => v, Err(e) => json!({"error": e}) },
         }))
+    }
+
+    /// The first node's channels in the file now, and the file.
+    fn local_channels(&self) -> Result<(String, Vec<config::Channel>), String> {
+        let old = self.read_config()?;
+        let cfg = Config::parse(&old).map_err(|e| format!("{e:#}"))?;
+        let list = cfg
+            .node
+            .into_iter()
+            .next()
+            .map(|n| n.channel)
+            .unwrap_or_default();
+        Ok((old, list))
+    }
+
+    /// `{"channels": [...], "base": [...]}`: the node's whole channel list. With `base` (the list
+    /// the caller started from), refuses if the file changed meanwhile.
+    fn channels_set(&self, params: &Value) -> Result<Value, String> {
+        let (old, now) = self.local_channels()?;
+        let parse = |v: &Value| -> Result<Vec<config::Channel>, String> {
+            serde_json::from_value(v.clone()).map_err(|e| format!("bad channel list: {e}"))
+        };
+        if !params["base"].is_null() && parse(&params["base"])? != now {
+            return Err("the channels changed since you loaded them; look again".into());
+        }
+        let new = config::set_channels(&old, 0, &parse(&params["channels"])?)
+            .map_err(|e| format!("{e:#}"))?;
+        self.write_reload(&new)
+    }
+
+    /// Atlas -> config: `{"apply": false}` shows the diff, `{"apply": true}` writes it.
+    fn channels_pull(&self, params: &Value) -> Result<Value, String> {
+        let a = self.call("channels.atlas", params)?;
+        let (old, local) = self.local_channels()?;
+        let atlas = a["channels"].as_array().cloned().unwrap_or_default();
+        let (list, plan) = crate::channels::plan_pull(&local, &atlas);
+        let mut out = json!({"node": a["node"], "readOnly": a["readOnly"], "diff": plan.diff, "changed": plan.changed});
+        if params["apply"] == true && plan.changed {
+            // Rows Atlas holds are taken as they are (Atlas checked them), so no strict check.
+            let new = config::write_channels(&old, 0, &list).map_err(|e| format!("{e:#}"))?;
+            out["result"] = self.write_reload(&new)?;
+        }
+        Ok(out)
     }
 
     fn call(&self, method: &str, params: &Value) -> Result<Value, String> {

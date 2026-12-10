@@ -2,8 +2,8 @@
 //! plus the snapshot and the methods the control socket hands to the main loop.
 
 use crate::atlas::{self, Client, Fail, Limiter, Outcome};
-use crate::config::{self, Config, Node};
-use crate::{detect, keys, rig, unix_now, utc, utc_now};
+use crate::config::{self, Channel, Config, Sync};
+use crate::{channels, detect, keys, rig, unix_now, utc, utc_now};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,12 @@ pub struct NodeState {
     last: Value,
     /// Atlas said `declared_state_active` on the last heartbeat.
     declared_active: bool,
+    /// Atlas's channels from the last good pull (sync_channels = "pull").
+    atlas_channels: Option<Vec<Channel>>,
+    read_only: bool,
+    next_sync: Option<Instant>,
+    /// Why syncing stopped until the next reload (403, 409, read-only, Atlas removed rows).
+    sync_stopped: Option<String>,
 }
 
 impl NodeState {
@@ -34,6 +40,10 @@ impl NodeState {
             sent_freq: None,
             last: Value::Null,
             declared_active: false,
+            atlas_channels: None,
+            read_only: false,
+            next_sync: None,
+            sync_stopped: None,
         }
     }
 }
@@ -101,7 +111,14 @@ impl Beacon {
         // shortcut: detection looks at the first node's channels (one node per config for now).
         let mut lines = match detect::listening_ports() {
             Ok(ports) => {
-                let r = detect::assess(&self.cfg.node[0].channel, &ports);
+                let chans: Vec<Channel> = channels::merged(
+                    &self.cfg.node[0].channel,
+                    self.nodes.first().and_then(|s| s.atlas_channels.as_deref()),
+                )
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
+                let r = detect::assess(&chans, &ports);
                 self.detected = self
                     .cfg
                     .beacon
@@ -177,12 +194,17 @@ impl Beacon {
                 FREQ_KEEP.as_secs()
             );
         }
+        self.sync(now);
         for (node, st) in self.cfg.node.iter().zip(self.nodes.iter_mut()) {
             let changed = freq.is_some() && freq != st.sent_freq;
             if !st.limiter.due(now, changed) {
                 continue;
             }
-            let body = heartbeat_body(node, report, freq, self.detected.as_deref());
+            let chans: Vec<Channel> = channels::merged(&node.channel, st.atlas_channels.as_deref())
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
+            let body = heartbeat_body(&chans, report, freq, self.detected.as_deref());
             let outcome = match self.client.heartbeat(&st.id, &body) {
                 Ok(warnings) => {
                     st.sent_freq = freq;
@@ -249,13 +271,20 @@ impl Beacon {
             },
             "rig": {"frequencyHz": freq, "error": self.rig_error},
             "detect": {"enabled": self.cfg.detect.enabled, "lines": self.detect_lines},
+            "sync": {"channels": self.cfg.beacon.sync_channels, "everyH": self.cfg.beacon.sync_every_h},
             "nodes": self.cfg.node.iter().zip(&self.nodes).map(|(n, s)| {
-                let near = nearest_channel(n, freq);
+                let list = channels::merged(&n.channel, s.atlas_channels.as_deref());
+                let flat: Vec<Channel> = list.iter().map(|(c, _)| c.clone()).collect();
+                let near = nearest_channel(&flat, freq);
                 json!({
                     "callsign": n.callsign, "id": s.id, "lastHeartbeat": s.last, "declaredActive": s.declared_active,
                     "limiter": s.limiter.summary(now),
-                    "channels": n.channel.iter().enumerate().map(|(i, c)| json!({
-                        "modem": c.modem, "frequencyHz": c.frequency_hz, "host": c.host, "current": near == Some(i),
+                    "channelsReadOnly": s.read_only,
+                    "syncStopped": s.sync_stopped,
+                    "channels": list.iter().enumerate().map(|(i, (c, o))| json!({
+                        "modem": c.modem, "variant": c.variant, "frequencyHz": c.frequency_hz,
+                        "serviceCode": c.code(), "host": c.host, "current": near == Some(i),
+                        "origin": o.as_str(),
                     })).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
@@ -298,6 +327,9 @@ impl Beacon {
                 |(i, id)| match old.get_mut(i).and_then(|s| s.take_if(|s| s.id == id)) {
                     Some(mut s) => {
                         s.limiter.set_every(every);
+                        // New settings or channels: sync again at once.
+                        s.next_sync = None;
+                        s.sync_stopped = None;
                         s
                     }
                     None => NodeState::new(id, cfg.beacon.heartbeat_s),
@@ -343,6 +375,20 @@ impl Beacon {
     pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "reload" => self.reload(),
+            "channels.atlas" => {
+                let i = self.node(params)?;
+                let g = self
+                    .client
+                    .get_state(&self.nodes[i].id)
+                    .map_err(state_error)?;
+                Ok(json!({"node": self.cfg.node[i].callsign, "id": g.id,
+                          "readOnly": g.channels_read_only, "channels": g.channels}))
+            }
+            "channels.push" => {
+                let i = self.node(params)?;
+                let want = params["diff"].as_array().cloned();
+                self.push(i, params["apply"] == true, want.as_deref())
+            }
             "state.get" => {
                 let i = self.node(params)?;
                 let g = self
@@ -400,6 +446,94 @@ fn check_note(n: &str) -> Result<&str, String> {
 }
 
 /// Atlas's state errors in words a sysop can act on.
+impl Beacon {
+    /// sync_channels = pull or push, per node, when due: at start, after a reload, and every
+    /// sync_every_h. A failed fetch keeps the last good list; a refusal stops until reload.
+    fn sync(&mut self, now: Instant) {
+        let mode = self.cfg.beacon.sync_channels;
+        if mode == Sync::Off {
+            return;
+        }
+        for i in 0..self.nodes.len() {
+            let st = &self.nodes[i];
+            if st.sync_stopped.is_some() || st.next_sync.is_some_and(|t| now < t) {
+                continue;
+            }
+            let every = Duration::from_secs(self.cfg.beacon.sync_every_h * 3600);
+            let cs = self.cfg.node[i].callsign.clone();
+            let r = if mode == Sync::Pull {
+                self.client.get_state(&self.nodes[i].id).map(|g| {
+                    let list: Vec<Channel> =
+                        g.channels.iter().filter_map(channels::from_atlas).collect();
+                    let st = &mut self.nodes[i];
+                    if st.atlas_channels.as_ref() != Some(&list) {
+                        log!("{cs}: {} channel(s) from Atlas", list.len());
+                    }
+                    st.read_only = g.channels_read_only;
+                    st.atlas_channels = Some(list);
+                })
+            } else {
+                match self.push(i, true, None) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        log!("{cs}: channel push stopped until the next reload: {e}");
+                        self.nodes[i].sync_stopped = Some(e);
+                        Ok(())
+                    }
+                }
+            };
+            let st = &mut self.nodes[i];
+            match r {
+                Ok(()) => st.next_sync = Some(now + every),
+                Err(Fail::Status(code @ (401 | 403 | 404), msg, _)) => {
+                    log!("{cs}: channel sync stopped until the next reload: Atlas {code}: {msg}");
+                    st.sync_stopped = Some(format!("Atlas {code}: {msg}"));
+                }
+                Err(e) => {
+                    log!("{cs}: channel sync: {e}; trying again in 10 minutes");
+                    st.next_sync = Some(now + Duration::from_secs(600));
+                }
+            }
+        }
+    }
+
+    /// Config -> Atlas for node `i` (see channels.rs for the rule). `apply` false: only the
+    /// plan. `want`: the diff the caller was shown; if Atlas changed since, nothing is written.
+    fn push(&mut self, i: usize, apply: bool, want: Option<&[Value]>) -> Result<Value, String> {
+        let id = self.nodes[i].id.clone();
+        let g = self.client.get_state(&id).map_err(state_error)?;
+        self.nodes[i].read_only = g.channels_read_only;
+        let (body, plan) =
+            channels::plan_push(&self.cfg.node[i].channel, &g.channels, g.channels_read_only)?;
+        let diff: Vec<Value> = plan.diff.iter().map(|l| json!(l)).collect();
+        if want.is_some_and(|w| w != diff.as_slice()) {
+            return Err("Atlas's channels changed since that preview; look again".into());
+        }
+        let mut out =
+            json!({"node": self.cfg.node[i].callsign, "diff": diff, "changed": plan.changed});
+        if apply && plan.changed {
+            let r = self.client.put_channels(&id, &body).map_err(|e| match e {
+                Fail::Status(409, msg, _) => format!("Atlas refused: {msg}"),
+                e => state_error(e),
+            })?;
+            if r["removed"].as_u64().unwrap_or(0) != 0 {
+                return Err(format!(
+                    "Atlas removed {} channel(s) it should have kept; stopping",
+                    r["removed"]
+                ));
+            }
+            log!(
+                "{}: pushed channels to Atlas: {} added, {} updated",
+                self.cfg.node[i].callsign,
+                r["added"],
+                r["updated"]
+            );
+            out["result"] = r;
+        }
+        Ok(out)
+    }
+}
+
 fn state_error(e: Fail) -> String {
     match e {
         Fail::Status(403, msg, _) => format!(
@@ -409,7 +543,7 @@ fn state_error(e: Fail) -> String {
             "Atlas: gateway not found: not one of yours, or an unclaimed Winlink listing".into()
         }
         Fail::Status(429, _, retry) => format!(
-            "Atlas: too many state changes (30 per hour per key); try again in {} s",
+            "Atlas: too many requests for this key; try again in {} s",
             retry.unwrap_or(300)
         ),
         Fail::Status(400, msg, _) => format!("Atlas refused the request: {msg}"),
@@ -419,7 +553,7 @@ fn state_error(e: Fail) -> String {
 
 /// The one place a heartbeat body is built. Fields that are off are left out, never sent empty.
 pub fn heartbeat_body(
-    node: &Node,
+    channels: &[Channel],
     report_frequency: bool,
     freq: Option<u64>,
     detected: Option<&[Value]>,
@@ -429,7 +563,7 @@ pub fn heartbeat_body(
     if let Some(f) = freq {
         m.insert("currentFrequencyHz".into(), json!(f));
     }
-    if let Some(modem) = current_modem(node, freq) {
+    if let Some(modem) = current_modem(channels, freq) {
         m.insert("currentModem".into(), json!(modem));
     }
     // busy: there is no way to observe it yet, so it is never sent.
@@ -441,9 +575,9 @@ pub fn heartbeat_body(
 }
 
 /// The index of the channel nearest the dial, within tolerance.
-fn nearest_channel(node: &Node, freq: Option<u64>) -> Option<usize> {
+fn nearest_channel(channels: &[Channel], freq: Option<u64>) -> Option<usize> {
     let f = freq?;
-    node.channel
+    channels
         .iter()
         .enumerate()
         .filter_map(|(i, c)| Some((c.frequency_hz?.abs_diff(f), i)))
@@ -454,12 +588,12 @@ fn nearest_channel(node: &Node, freq: Option<u64>) -> Option<usize> {
 
 /// The modem of the channel nearest the dial (within tolerance); without a match, the modem
 /// only if every channel shares it, so the modem can't give away which channel is in use.
-fn current_modem(node: &Node, freq: Option<u64>) -> Option<&str> {
-    if let Some(i) = nearest_channel(node, freq) {
-        return Some(&node.channel[i].modem);
+fn current_modem(channels: &[Channel], freq: Option<u64>) -> Option<&str> {
+    if let Some(i) = nearest_channel(channels, freq) {
+        return Some(&channels[i].modem);
     }
-    let first = node.channel.first()?;
-    node.channel
+    let first = channels.first()?;
+    channels
         .iter()
         .all(|c| c.modem == first.modem)
         .then_some(first.modem.as_str())

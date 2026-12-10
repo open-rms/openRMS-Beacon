@@ -10,6 +10,7 @@ macro_rules! log {
 }
 
 mod atlas;
+mod channels;
 mod config;
 mod daemon;
 mod detect;
@@ -145,6 +146,21 @@ Declare state, Config. Works over SSH. When stdout is not a terminal it prints `
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// List, add, edit or remove channels, or sync them with Atlas (pull / push)
+    #[command(
+        long_about = "Channels without editing the TOML: the change goes through the \
+running beacon (validated, saved atomically with the old file kept as .bak, reloaded), or straight \
+to the config file when no beacon runs. Comments in the file are not kept.
+
+`pull` copies Atlas's channel list into the config and `push` sends the config's to Atlas; both \
+show the change first and do nothing without --yes. Pull never removes a config row and push \
+never removes an Atlas channel. A claimed Winlink listing's channels can be pulled, not pushed. \
+See docs/channels.md."
+    )]
+    Channels {
+        #[command(subcommand)]
+        cmd: ChannelsCmd,
+    },
     /// Install, remove or control the background service (Linux systemd; never prompts)
     Service {
         #[command(subcommand)]
@@ -253,6 +269,54 @@ enum ConfigCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ChannelsCmd {
+    /// The config's channels, numbered (and, with sync_channels = pull, Atlas's others)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a channel, e.g. `channels add --modem vara-hf --variant 2300 --frequency 14.110`
+    Add(ChanArgs),
+    /// Change channel N (from `channels list`); give only what changes, `-` clears a field
+    Edit {
+        n: usize,
+        #[command(flatten)]
+        args: ChanArgs,
+    },
+    /// Remove channel N (from `channels list`) from the config (never from Atlas)
+    Remove { n: usize },
+    /// Atlas's channels into the config: shows the change; --yes writes it
+    Pull {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The config's channels to Atlas: shows the change; --yes sends it
+    Push {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct ChanArgs {
+    /// Atlas modem id: vara-hf, vara-fm, ardop, packet, pactor, mercury, ... (modes.md)
+    #[arg(long)]
+    modem: Option<String>,
+    /// The modem's variant, e.g. 500, 2300, 2750 for VARA HF; NARROW or WIDE for VARA FM
+    #[arg(long)]
+    variant: Option<String>,
+    /// Dial frequency: 14.110 (MHz), 14110kHz, or 14110000 (Hz)
+    #[arg(long)]
+    frequency: Option<String>,
+    /// Service code (default PUBLIC; Mercury, XARA, ... use their own)
+    #[arg(long)]
+    service_code: Option<String>,
+    /// The modem's local TCP host:port, for detection (never sent to Atlas)
+    #[arg(long)]
+    host: Option<String>,
+}
+
 fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
@@ -287,6 +351,7 @@ fn main() {
             cmd: ConfigCmd::Get,
         } => ctl("config.get", Value::Null).map(|v| print!("{}", v["toml"].as_str().unwrap_or(""))),
         Cmd::Service { cmd } => std::process::exit(service_cmd(cli.config, cmd)),
+        Cmd::Channels { cmd } => channels_cmd(cli.config, cmd),
         Cmd::Config {
             cmd: ConfigCmd::Set { key, value },
         } => {
@@ -735,6 +800,13 @@ fn print_atlas(r: &Value) {
 }
 
 fn state_direct(cli: Option<PathBuf>, method: &str, params: &Value) -> Result<Value> {
+    direct_beacon(cli)?
+        .call(method, params)
+        .map_err(anyhow::Error::msg)
+}
+
+/// A Beacon for one command, without the daemon (looks the gateway id up when the config has none).
+fn direct_beacon(cli: Option<PathBuf>) -> Result<Beacon> {
     let (cfg, client, _, _) = load(cli)?;
     let mut ids = Vec::new();
     for n in &cfg.node {
@@ -749,8 +821,212 @@ fn state_direct(cli: Option<PathBuf>, method: &str, params: &Value) -> Result<Va
             n.id.clone()
         });
     }
-    let mut b = Beacon::new(cfg, client, ids);
-    b.call(method, params).map_err(anyhow::Error::msg)
+    Ok(Beacon::new(cfg, client, ids))
+}
+
+/// A control-socket method, from the running beacon or, without one, done here on the config
+/// file (Atlas calls then use the key, if this user can read it).
+fn chan_call(cli: &Option<PathBuf>, method: &str, params: Value) -> Result<Value> {
+    match ipc::request(method, params.clone()) {
+        Ok(v) => Ok(v),
+        Err(ipc::CallError::Failed(e)) => bail!("{e}"),
+        Err(ipc::CallError::NoDaemon(_)) => {
+            let path = config::find(cli.clone())?;
+            let (tx, rx) = std::sync::mpsc::channel::<ipc::Call>();
+            let p = path.clone();
+            std::thread::spawn(move || {
+                let mut b: Option<Result<Beacon, String>> = None;
+                for c in rx {
+                    let r = if c.method == "reload" {
+                        Ok(json!("no beacon running; the file is saved"))
+                    } else {
+                        let b = b.get_or_insert_with(|| {
+                            direct_beacon(Some(p.clone())).map_err(|e| format!("{e:#}"))
+                        });
+                        match b {
+                            Ok(b) => b.call(&c.method, &c.params),
+                            Err(e) => Err(e.clone()),
+                        }
+                    };
+                    let _ = c.reply.send(r);
+                }
+            });
+            let ctl = ipc::Ctl {
+                snapshot: Default::default(),
+                tx,
+                cfg_path: path,
+            };
+            ctl.dispatch(method, &params).map_err(anyhow::Error::msg)
+        }
+    }
+}
+
+fn channels_cmd(cli: Option<PathBuf>, cmd: ChannelsCmd) -> Result<()> {
+    let text = chan_call(&cli, "config.get", Value::Null)?;
+    let cfg = Config::parse(text["toml"].as_str().unwrap_or_default())?;
+    let rows = cfg
+        .node
+        .first()
+        .map(|n| n.channel.clone())
+        .unwrap_or_default();
+    let save = |list: Vec<config::Channel>| -> Result<()> {
+        let r = chan_call(
+            &cli,
+            "channels.set",
+            json!({"channels": list, "base": rows}),
+        )?;
+        println!("ok    saved {} (old copy: {})", r["written"], r["backup"]);
+        match &r["reload"] {
+            Value::String(s) => println!("ok    {s}"),
+            v => match v["error"].as_str() {
+                Some(e) => println!("FAIL  reload: {e}"),
+                None => println!("ok    reloaded"),
+            },
+        }
+        Ok(())
+    };
+    let pick = |n: usize| -> Result<usize> {
+        if n == 0 || n > rows.len() {
+            bail!(
+                "no channel {n}: `channels list` numbers them 1 to {}",
+                rows.len()
+            );
+        }
+        Ok(n - 1)
+    };
+    match cmd {
+        ChannelsCmd::List { json } => {
+            // The running beacon's merged list says which rows came from Atlas.
+            let atlas: Vec<Value> = ipc::request("status", Value::Null)
+                .ok()
+                .and_then(|s| s["nodes"][0]["channels"].as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c["origin"] == "atlas")
+                .collect();
+            if json {
+                println!("{}", json!({"config": rows, "atlasOnly": atlas}));
+                return Ok(());
+            }
+            if rows.is_empty() && atlas.is_empty() {
+                println!(
+                    "no channels (add one: openrms-beacon channels add --modem vara-hf --frequency 14.110)"
+                );
+            }
+            for (i, c) in rows.iter().enumerate() {
+                let host = c
+                    .host
+                    .as_deref()
+                    .map(|h| format!("  host {h}"))
+                    .unwrap_or_default();
+                println!("{:>3}  {}{host}", i + 1, channels::describe(c));
+            }
+            for a in &atlas {
+                if let Ok(c) = serde_json::from_value::<config::Channel>(json!({
+                    "modem": a["modem"], "variant": a["variant"], "frequency_hz": a["frequencyHz"],
+                    "service_code": a["serviceCode"]}))
+                {
+                    println!(
+                        "  -  {}  (from Atlas, not in the config)",
+                        channels::describe(&c)
+                    );
+                }
+            }
+            Ok(())
+        }
+        ChannelsCmd::Add(a) => {
+            let mut c = config::Channel {
+                modem: a
+                    .modem
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("--modem is required"))?,
+                ..Default::default()
+            };
+            apply_args(&mut c, a)?;
+            c.check().map_err(anyhow::Error::msg)?;
+            let mut list = rows.clone();
+            list.push(c);
+            save(list)
+        }
+        ChannelsCmd::Edit { n, args } => {
+            let i = pick(n)?;
+            let mut list = rows.clone();
+            apply_args(&mut list[i], args)?;
+            list[i].check().map_err(anyhow::Error::msg)?;
+            save(list)
+        }
+        ChannelsCmd::Remove { n } => {
+            let i = pick(n)?;
+            let mut list = rows.clone();
+            let gone = list.remove(i);
+            println!(
+                "      removing {} from the config",
+                channels::describe(&gone)
+            );
+            save(list)
+        }
+        ChannelsCmd::Pull { yes } | ChannelsCmd::Push { yes } => {
+            let pull = matches!(cmd, ChannelsCmd::Pull { .. });
+            let method = if pull {
+                "channels.pull"
+            } else {
+                "channels.push"
+            };
+            let r = chan_call(&cli, method, json!({"apply": yes}))?;
+            print_lines(&r["diff"]);
+            match (r["changed"] == true, yes) {
+                (false, _) => println!("ok    nothing to change"),
+                (true, false) => println!(
+                    "      nothing written: run `openrms-beacon channels {}` --yes to {}",
+                    if pull { "pull" } else { "push" },
+                    if pull {
+                        "save this to the config"
+                    } else {
+                        "send this to Atlas"
+                    }
+                ),
+                (true, true) if pull => println!(
+                    "ok    saved to the config (old copy: {})",
+                    r["result"]["backup"]
+                ),
+                (true, true) => println!(
+                    "ok    Atlas: {} added, {} updated, {} unchanged",
+                    r["result"]["added"], r["result"]["updated"], r["result"]["unchanged"]
+                ),
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Fill a channel from the add/edit flags; `-` clears an optional field.
+fn apply_args(c: &mut config::Channel, a: ChanArgs) -> Result<()> {
+    let opt = |v: String| (v != "-").then_some(v);
+    if let Some(m) = a.modem {
+        c.modem = m.trim().to_ascii_lowercase();
+    }
+    if let Some(v) = a.variant {
+        // Fixed lists are capitals (NARROW, 2000 FM); free text stays as typed.
+        let up = v.trim().to_ascii_uppercase();
+        c.variant = opt(if config::variants(&c.modem).contains(&up.as_str()) {
+            up
+        } else {
+            v.trim().into()
+        });
+    }
+    if let Some(f) = a.frequency {
+        c.frequency_hz = opt(f)
+            .map(|f| config::parse_frequency(&f))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+    }
+    if let Some(s) = a.service_code {
+        c.service_code = opt(s.trim().to_ascii_uppercase());
+    }
+    if let Some(h) = a.host {
+        c.host = opt(h.trim().to_string());
+    }
+    Ok(())
 }
 
 /// Device flow with openRMS Accounts, then mint a renewable Atlas key and save it (0600,

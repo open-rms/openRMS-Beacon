@@ -39,6 +39,9 @@ pub struct Gateway {
     /// online, listed, stale or offline (Atlas's view).
     #[serde(default)]
     pub status: String,
+    /// The listing's channels, every field (they go back whole on a push).
+    #[serde(default)]
+    pub channels: Vec<Value>,
 }
 
 pub struct Client {
@@ -111,6 +114,21 @@ impl Client {
             .send_string(&body.to_string())
             .map_err(fail)?;
         declared(r)
+    }
+
+    /// PUT /me/gateways/{id}/channels: the whole list (Atlas merges on frequency, modem and
+    /// variant, and deletes what's missing). Returns {added, updated, removed, unchanged, channels}.
+    pub fn put_channels(&self, id: &str, channels: &[Value]) -> Result<Value, Fail> {
+        let r = self
+            .auth(
+                self.agent
+                    .put(&format!("{}/api/v1/me/gateways/{id}/channels", self.base)),
+            )
+            .set("Content-Type", "application/json")
+            .send_string(&serde_json::json!({ "channels": channels }).to_string())
+            .map_err(fail)?;
+        r.into_json()
+            .map_err(|e| Fail::Transport(format!("bad channels reply: {e}")))
     }
 
     /// Back on the air. Succeeds when nothing is declared too.
@@ -417,6 +435,7 @@ mod tests {
             channels_read_only: source == "winlink",
             declared: Value::Null,
             status: String::new(),
+            channels: Vec::new(),
         };
         let gws = vec![
             g("a", "N0CALL-10", "openrms"),

@@ -2,11 +2,78 @@
 //! `ORMK_KEY` or from `key_file` (relative to the config dir, 0600 on Unix).
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const FILE_NAME: &str = "beacon.toml";
 pub const KEY_PREFIX: &str = "ormk_";
+
+/// Variants Atlas accepts per modem (openRMS-Spec atlas/modes.md); an empty list takes any text.
+pub fn variants(modem: &str) -> &'static [&'static str] {
+    match modem {
+        "packet" => &["1200", "2400", "4800", "9600", "19200", "38400"],
+        "pactor" => &[
+            "1", "1,2", "1,2,3", "2", "2,3", "3", "1,2,3,4", "2,3,4", "3,4", "4",
+        ],
+        "ardop" => &["200", "500", "1000", "2000", "2000 FM"],
+        "vara-hf" | "mercury" => &["500", "2300", "2750"],
+        "vara-fm" | "vardefm" => &["NARROW", "WIDE"],
+        "xara" => &["500", "2300", "2750", "FM NARROW", "FM WIDE"],
+        "data2g" => &["500", "1200", "2400"],
+        "aether-hf" => &["500", "2300"],
+        "modem73" => &["2400"],
+        _ => &[],
+    }
+}
+
+/// "The service code names the modem" (modes.md): these modems are listed under their own code,
+/// and their codes mean those modems.
+pub const MODEM_CODES: [(&str, &str); 7] = [
+    ("mercury", "MERCURY"),
+    ("xara", "XARA"),
+    ("data2g", "DATA2G"),
+    ("aether-hf", "AETHER"),
+    ("modem73", "MODEM73"),
+    ("ion-hf", "IONHF"),
+    ("vardefm", "VARDEFM"),
+];
+
+/// The code a channel is listed under when none is given.
+pub fn default_code(modem: &str) -> &'static str {
+    MODEM_CODES
+        .iter()
+        .find(|(m, _)| *m == modem)
+        .map_or("PUBLIC", |(_, c)| c)
+}
+
+/// `14.110`, `14.110MHz`, `14110kHz`, `14110000`, `14110000Hz` to Hz. A bare number with a dot or
+/// under 1000 is MHz, a bare integer from 100000 is Hz; anything between is ambiguous.
+pub fn parse_frequency(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_ascii_lowercase().replace([' ', '_'], "");
+    let bad = || format!("frequency {s:?}: use 14.110 (MHz), 14110kHz or 14110000 (Hz)");
+    let (num, mult) = if let Some(n) = t.strip_suffix("mhz") {
+        (n, 1e6)
+    } else if let Some(n) = t.strip_suffix("khz") {
+        (n, 1e3)
+    } else if let Some(n) = t.strip_suffix("hz") {
+        (n, 1.0)
+    } else {
+        let v: f64 = t.parse().map_err(|_| bad())?;
+        if t.contains('.') || v < 1000.0 {
+            (t.as_str(), 1e6)
+        } else if v >= 100_000.0 {
+            (t.as_str(), 1.0)
+        } else {
+            return Err(bad());
+        }
+    };
+    let v: f64 = num.parse().map_err(|_| bad())?;
+    let hz = (v * mult).round();
+    if !(100_000.0..=1_300_000_000.0).contains(&hz) {
+        return Err(format!("frequency {s:?} is outside 100 kHz to 1.3 GHz"));
+    }
+    Ok(hz as u64)
+}
 
 /// Atlas modem ids (openRMS-Spec atlas/modes.md, `ModemId`).
 pub const MODEMS: &[&str] = &[
@@ -81,6 +148,9 @@ pub struct Beacon {
     pub report_busy: bool,
     /// Send `detected` (needs `[detect] enabled`).
     pub report_detected: bool,
+    pub sync_channels: Sync,
+    /// Hours between channel syncs with Atlas (when sync_channels is pull or push).
+    pub sync_every_h: u64,
 }
 
 impl Default for Beacon {
@@ -90,6 +160,8 @@ impl Default for Beacon {
             report_frequency: false,
             report_busy: false,
             report_detected: false,
+            sync_channels: Sync::Off,
+            sync_every_h: 6,
         }
     }
 }
@@ -123,13 +195,115 @@ pub struct Node {
     pub channel: Vec<Channel>,
 }
 
-/// Only the fields the beacon uses; the rest (variant, service_code) are accepted and ignored.
-#[derive(Debug, Deserialize, Default)]
+/// A channel. (frequency_hz, modem, variant) is its identity on Atlas; `host` is local only.
+#[derive(Debug, Deserialize, Serialize, Default, Clone, PartialEq)]
 pub struct Channel {
     pub modem: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_hz: Option<u64>,
+    /// Atlas service code (default PUBLIC, or the modem's own code: see MODEM_CODES).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_code: Option<String>,
     /// The modem's TCP host:port, for detection (default: the modem's usual port on this machine).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+impl Channel {
+    /// The Atlas identity, or None without a frequency (such a row is local only).
+    pub fn key(&self) -> Option<(u64, String, String)> {
+        Some((
+            self.frequency_hz?,
+            self.modem.clone(),
+            self.variant.clone().unwrap_or_default(),
+        ))
+    }
+
+    pub fn code(&self) -> String {
+        self.service_code
+            .clone()
+            .unwrap_or_else(|| default_code(&self.modem).into())
+    }
+
+    /// The strict check for rows being added, edited or pushed (Atlas's rules plus the Spec's
+    /// "the service code names the modem"). Loading a config stays lenient so an upgrade never
+    /// stops a working install; `check` reports what this finds.
+    pub fn check(&self) -> Result<(), String> {
+        if !MODEMS.contains(&self.modem.as_str()) {
+            return Err(format!(
+                "modem {:?} is not an Atlas modem id ({})",
+                self.modem,
+                MODEMS.join(", ")
+            ));
+        }
+        if let Some(v) = &self.variant {
+            let ok = variants(&self.modem);
+            if v.trim().is_empty() || v.len() > 32 || (!ok.is_empty() && !ok.contains(&v.as_str()))
+            {
+                return Err(format!(
+                    "variant {v:?} is not valid for {} ({})",
+                    self.modem,
+                    if ok.is_empty() {
+                        "free text, 1-32 characters".into()
+                    } else {
+                        ok.join(", ")
+                    }
+                ));
+            }
+        }
+        // No frequency is allowed: such a row only names the modem (local only, never pushed).
+        if let Some(f) = self
+            .frequency_hz
+            .filter(|f| !(100_000..=1_300_000_000).contains(f))
+        {
+            return Err(format!("frequency {f} Hz is outside 100 kHz to 1.3 GHz"));
+        }
+        if let Some(c) = &self.service_code {
+            if c.is_empty()
+                || c.len() > 16
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Err(format!(
+                    "service code {c:?}: 1-16 capital letters or digits"
+                ));
+            }
+            let own = MODEM_CODES
+                .iter()
+                .find(|(m, _)| *m == self.modem)
+                .map(|(_, c)| *c);
+            let named = MODEM_CODES.iter().find(|(_, mc)| *mc == c).map(|(m, _)| *m);
+            if let Some(own) = own.filter(|o| o != c) {
+                return Err(format!(
+                    "{} channels are listed under {own} (the service code names the modem)",
+                    self.modem
+                ));
+            }
+            if let Some(m) = named.filter(|m| *m != self.modem) {
+                return Err(format!(
+                    "service code {c} means the {m} modem (the service code names the modem)"
+                ));
+            }
+        }
+        if let Some(h) = self.host.as_ref().filter(|h| host_port(h).is_none()) {
+            return Err(format!("host {h:?} must be host:port"));
+        }
+        Ok(())
+    }
+}
+
+/// `[beacon] sync_channels`: whether Atlas's channel list feeds the beacon (pull) or the
+/// config's list goes to Atlas (push). See docs/channels.md for the rule.
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Sync {
+    #[default]
+    Off,
+    Pull,
+    Push,
 }
 
 impl Config {
@@ -186,6 +360,9 @@ impl Config {
         if !(10..=3600).contains(&self.detect.interval_s) {
             bail!("[detect] interval_s must be 10 to 3600");
         }
+        if !(1..=168).contains(&self.beacon.sync_every_h) {
+            bail!("[beacon] sync_every_h must be 1 to 168");
+        }
         if self.beacon.heartbeat_s < 60 {
             bail!("heartbeat_s must be at least 60 (Atlas allows 120 heartbeats/hour per key)");
         }
@@ -204,6 +381,54 @@ impl Config {
     pub fn issuer(&self) -> &str {
         self.atlas.issuer.trim_end_matches('/')
     }
+}
+
+/// Replace node `i`'s channel list in a config text (the rest of the file stays as parsed;
+/// comments are not kept), checking new or changed rows strictly, then validate the result.
+pub fn set_channels(text: &str, i: usize, channels: &[Channel]) -> Result<String> {
+    let old = Config::parse(text)?
+        .node
+        .into_iter()
+        .nth(i)
+        .map(|n| n.channel)
+        .unwrap_or_default();
+    for (n, c) in channels.iter().enumerate() {
+        if !old.contains(c) {
+            c.check()
+                .map_err(|e| anyhow::anyhow!("channel {}: {e}", n + 1))?;
+        }
+    }
+    let keys: Vec<_> = channels.iter().filter_map(Channel::key).collect();
+    if let Some(k) = keys
+        .iter()
+        .enumerate()
+        .find(|(n, k)| keys[..*n].contains(k))
+        .map(|(_, k)| k)
+    {
+        bail!("{} Hz {} {} is listed twice", k.0, k.1, k.2.trim());
+    }
+    write_channels(text, i, channels)
+}
+
+/// `set_channels` without the strict row check (for rows taken from Atlas or kept as they were).
+pub fn write_channels(text: &str, i: usize, channels: &[Channel]) -> Result<String> {
+    let mut doc: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| anyhow::anyhow!("current config: {}", e.message()))?;
+    let node = doc
+        .get_mut("node")
+        .and_then(|n| n.as_array_mut())
+        .and_then(|a| a.get_mut(i))
+        .and_then(|n| n.as_table_mut())
+        .with_context(|| format!("no [[node]] number {}", i + 1))?;
+    if channels.is_empty() {
+        node.remove("channel");
+    } else {
+        node.insert("channel".into(), toml::Value::try_from(channels)?);
+    }
+    let out = toml::to_string(&doc)?;
+    Config::parse(&out)?;
+    Ok(out)
 }
 
 /// Where the key goes and who mints it: never changed over the control socket, so a member of the
@@ -441,6 +666,127 @@ pub fn check_private(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frequencies() {
+        for (s, hz) in [
+            ("14.110", 14_110_000),
+            ("14.110 MHz", 14_110_000),
+            ("14110kHz", 14_110_000),
+            ("14110000", 14_110_000),
+            ("14110000Hz", 14_110_000),
+            ("145.05", 145_050_000),
+            ("7", 7_000_000),
+            ("3.5875", 3_587_500),
+        ] {
+            assert_eq!(parse_frequency(s), Ok(hz), "{s}");
+        }
+        for s in ["14110", "abc", "", "2000MHz", "50kHz"] {
+            assert!(parse_frequency(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn channel_rules() {
+        let c = |m: &str, v: Option<&str>, code: Option<&str>| Channel {
+            modem: m.into(),
+            variant: v.map(String::from),
+            frequency_hz: Some(14_105_000),
+            service_code: code.map(String::from),
+            host: None,
+        };
+        assert!(c("vara-hf", Some("2300"), None).check().is_ok());
+        assert!(
+            c("vara-hf", Some("2400"), None)
+                .check()
+                .unwrap_err()
+                .contains("500, 2300, 2750")
+        );
+        assert!(
+            c("whale", Some("anything"), None).check().is_ok(),
+            "no list: free text"
+        );
+        assert!(
+            c("vara", None, None)
+                .check()
+                .unwrap_err()
+                .contains("not an Atlas modem")
+        );
+        assert!(c("vara-hf", None, Some("EMCOMM")).check().is_ok());
+        assert!(c("vara-hf", None, Some("emcomm")).check().is_err());
+        assert!(
+            c("mercury", None, Some("PUBLIC"))
+                .check()
+                .unwrap_err()
+                .contains("MERCURY")
+        );
+        assert!(c("mercury", None, Some("MERCURY")).check().is_ok());
+        assert!(
+            c("vara-hf", None, Some("XARA"))
+                .check()
+                .unwrap_err()
+                .contains("xara modem")
+        );
+        assert_eq!(c("aether-hf", None, None).code(), "AETHER");
+        assert_eq!(c("ardop", None, None).code(), "PUBLIC");
+        let none = Channel {
+            frequency_hz: None,
+            ..c("vara-hf", None, None)
+        };
+        assert!(none.check().is_ok() && none.key().is_none());
+    }
+
+    #[test]
+    fn set_channels_keeps_the_rest_and_checks_new_rows() {
+        let text = "[beacon]\nheartbeat_s = 300\n[[node]]\ncallsign = \"A\"\n[[node.channel]]\nmodem = \"whale\"\nvariant = \"\"\n";
+        let old = Config::parse(text).unwrap().node[0].channel.clone();
+        // The old row would fail the strict check (empty variant) but is kept as it was.
+        let mut list = old.clone();
+        list.push(Channel {
+            modem: "vara-hf".into(),
+            frequency_hz: Some(7_101_500),
+            ..Default::default()
+        });
+        let out = set_channels(text, 0, &list).unwrap();
+        let cfg = Config::parse(&out).unwrap();
+        assert_eq!(cfg.beacon.heartbeat_s, 300);
+        assert_eq!(cfg.node[0].channel, list);
+        list.push(Channel {
+            modem: "vara-hf".into(),
+            frequency_hz: Some(7_101_500),
+            ..Default::default()
+        });
+        assert!(
+            set_channels(text, 0, &list)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+        list.pop();
+        list.push(Channel {
+            modem: "nope".into(),
+            ..Default::default()
+        });
+        assert!(set_channels(text, 0, &list).is_err());
+        assert!(
+            Config::parse(&set_channels(text, 0, &[]).unwrap())
+                .unwrap()
+                .node[0]
+                .channel
+                .is_empty()
+        );
+        assert!(
+            Config::parse("[beacon]\nsync_channels = \"pull\"\n[[node]]\ncallsign = \"A\"\n")
+                .unwrap()
+                .beacon
+                .sync_channels
+                == Sync::Pull
+        );
+        assert!(
+            Config::parse("[beacon]\nsync_channels = \"both\"\n[[node]]\ncallsign = \"A\"\n")
+                .is_err()
+        );
+    }
 
     const MIN: &str = "[[node]]\ncallsign = \"N0CALL-10\"\n";
 
