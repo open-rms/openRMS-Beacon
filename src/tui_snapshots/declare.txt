@@ -1,19 +1,16 @@
  1 Status │ 2 Channels │ 3 Log │ 4 Declare state │ 5 Config
  openrms-beacon: Declare state ─────────────────────────────────────────────────────────────────────
-Mark this gateway down on Atlas, through the beacon (the key stays with it).
-
+Mark this gateway down on Atlas, through the beacon.
   State < down (maintenance) >
   Note  antenna work
 > Until 6h
-         = 2026-12-09T18:00:00Z
-         6h, 3d, 2026-12-12 (end of day), 2026-12-12T18:00 (local), ...Z
-
+        = 2026-12-09T18:00:00Z
+        6h, 3d, 2026-12-12, 2026-12-12T18:00 (local), ...Z
   declared: none (on the air)
 
-While marked, an openRMS listing leaves the Winlink-compatible feed (Pat's list). A claimed Winlink
-listing leaves that feed only if your callsign is verified; otherwise the mark shows on the openRMS
-site only. Send it again to renew. Needs a key with gateways:write; at most 30 changes per hour per
-key.
+While marked, an openRMS listing leaves the Winlink feed (Pat's list); a claimed Winlink listing
+leaves it only if your callsign is verified, else the mark shows on the openRMS site only. Send
+again to renew. Needs gateways:write; 30 changes an hour per key.
 
 
 
@@ -27,4 +24,7 @@ key.
 
 
 
-Up/Down field  Left/Right state  Enter edit  s submit  c clear  Tab/1-5 screens  r refresh  q quit
+
+
+Up/Down field  Left/Right state  Enter edit  s send  c clear
+Tab/1-5 screens  r refresh  q quit

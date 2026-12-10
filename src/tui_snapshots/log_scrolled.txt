@@ -1,7 +1,6 @@
  1 Status │ 2 Channels │ 3 Log │ 4 Declare state │ 5 Config
  openrms-beacon: Log ───────────────────────────────────────────────────────────────────────────────
-2026-12-09T11:05:00Z line 5                                          scrolled back 10 (End follows)
-2026-12-09T11:06:00Z line 6
+2026-12-09T11:06:00Z line 6                                          scrolled back 10 (End follows)
 2026-12-09T11:07:00Z line 7
 2026-12-09T11:08:00Z line 8
 2026-12-09T11:09:00Z line 9
@@ -27,4 +26,5 @@
 2026-12-09T11:29:00Z line 29
 2026-12-09T11:30:00Z line 30
 
-Up/Down PgUp/PgDn scroll  Home top  End/f follow  Tab/1-5 screens  r refresh  q quit
+Up/Down PgUp/PgDn scroll  Home top  End/f follow
+Tab/1-5 screens  r refresh  q quit

@@ -26,5 +26,5 @@ file itself.
 
 
 
-
-Up/Down key  Enter edit  e $EDITOR  Tab/1-5 screens  r refresh  q quit
+Up/Down key  Enter edit  e $EDITOR
+Tab/1-5 screens  r refresh  q quit

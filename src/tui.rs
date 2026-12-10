@@ -23,7 +23,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 const ATLAS_EVERY_S: u64 = 60;
 const LOG_LINES: u64 = 1000;
 pub const MIN_W: u16 = 60;
-pub const MIN_H: u16 = 16;
+pub const MIN_H: u16 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -270,6 +270,8 @@ impl App {
         match self.tab {
             Tab::Declare if self.field == 1 => self.note = text,
             Tab::Declare => self.until = text,
+            // Empty: nothing to send (a value can't be unset from here).
+            Tab::Config if text.trim().is_empty() => {}
             Tab::Config => {
                 let key = KEYS[self.sel].0;
                 // As `config set`: JSON if it parses (numbers, true/false), else a string.
@@ -364,7 +366,7 @@ impl App {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .areas(area);
         let titles = TABS
@@ -413,17 +415,21 @@ impl App {
         );
     }
 
-    fn hints(&self) -> String {
+    /// Two lines, each under 60 columns: this screen's keys, then the global ones.
+    fn hints(&self) -> Vec<Line<'static>> {
         if self.edit.is_some() {
-            return "typing: Enter keeps  Esc cancels".into();
+            return vec![Line::raw("typing: Enter keeps  Esc cancels  Ctrl-C quits")];
         }
         let tab = match self.tab {
-            Tab::Log => "Up/Down PgUp/PgDn scroll  Home top  End/f follow  ",
-            Tab::Declare => "Up/Down field  Left/Right state  Enter edit  s submit  c clear  ",
-            Tab::Config => "Up/Down key  Enter edit  e $EDITOR  ",
+            Tab::Log => "Up/Down PgUp/PgDn scroll  Home top  End/f follow",
+            Tab::Declare => "Up/Down field  Left/Right state  Enter edit  s send  c clear",
+            Tab::Config => "Up/Down key  Enter edit  e $EDITOR",
             _ => "",
         };
-        format!("{tab}Tab/1-5 screens  r refresh  q quit")
+        vec![
+            Line::raw(tab),
+            Line::raw("Tab/1-5 screens  r refresh  q quit"),
+        ]
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
@@ -664,26 +670,22 @@ impl App {
             _ => "< ok (clear the mark) >",
         };
         let preview = if STATES[self.state] == "ok" {
-            Line::raw("         ok clears the mark; note and until are not used")
+            Line::raw("        ok clears the mark; note and until are not used")
         } else if self.until.trim().is_empty() {
-            Line::raw("         empty: Atlas's default, 72 hours")
+            Line::raw("        empty: Atlas's default, 72 hours")
         } else {
             match crate::when::until(&self.until, self.now) {
-                Ok(u) => Line::raw(format!("         = {u}")),
-                Err(e) => red(format!("         {e}")),
+                Ok(u) => Line::raw(format!("        = {u}")),
+                Err(e) => red(format!("        {e}")),
             }
         };
         let mut l = vec![
-            Line::raw(
-                "Mark this gateway down on Atlas, through the beacon (the key stays with it).",
-            ),
-            Line::raw(""),
+            Line::raw("Mark this gateway down on Atlas, through the beacon."),
             field(0, "State", state),
             field(1, "Note", &self.note),
             field(2, "Until", &self.until),
             preview,
-            Line::raw("         6h, 3d, 2026-12-12 (end of day), 2026-12-12T18:00 (local), ...Z"),
-            Line::raw(""),
+            Line::raw("        6h, 3d, 2026-12-12, 2026-12-12T18:00 (local), ...Z"),
         ];
         match self.atlas.first().map(|(_, r)| r) {
             Some(Ok(g)) => l.push(declared_line(&g["declared"])),
@@ -693,17 +695,17 @@ impl App {
         l.extend([
             Line::raw(""),
             Line::raw(
-                "While marked, an openRMS listing leaves the Winlink-compatible feed (Pat's \
-                 list). A claimed Winlink listing leaves that feed only if your callsign is \
-                 verified; otherwise the mark shows on the openRMS site only. Send it again to \
-                 renew. Needs a key with gateways:write; at most 30 changes per hour per key.",
+                "While marked, an openRMS listing leaves the Winlink feed (Pat's list); a \
+                 claimed Winlink listing leaves it only if your callsign is verified, else the \
+                 mark shows on the openRMS site only. Send again to renew. Needs gateways:write; \
+                 30 changes an hour per key.",
             ),
         ]);
         f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), area);
     }
 
     fn draw_config(&self, f: &mut Frame, area: Rect) {
-        let mut l = vec![Line::raw(format!("file {}", self.cfg_path)), Line::raw("")];
+        let mut rows = vec![Line::raw(format!("file {}", self.cfg_path)), Line::raw("")];
         for (i, (key, help)) in KEYS.iter().enumerate() {
             let sel = self.sel == i;
             let val = match (&self.edit, sel) {
@@ -715,23 +717,25 @@ impl App {
             } else {
                 Style::new()
             };
-            l.push(Line::from(vec![
+            rows.push(Line::from(vec![
                 Span::styled(format!("{key:<24} {val:<16}"), style),
                 Span::styled(format!(" {help}"), Style::new().add_modifier(Modifier::DIM)),
             ]));
         }
-        l.extend([
-            Line::raw(""),
-            Line::raw(
-                "Enter edits a value: the beacon checks it, saves the file atomically (old copy \
-                 in .bak) and reloads. e opens $EDITOR on the whole file. atlas.url, \
-                 atlas.issuer and atlas.key_file change only in the file itself.",
-            ),
-        ]);
+        let mut l = vec![Line::raw(
+            "Enter edits a value: the beacon checks it, saves the file atomically (old copy in \
+             .bak) and reloads. e opens $EDITOR on the whole file. atlas.url, atlas.issuer and \
+             atlas.key_file change only in the file itself.",
+        )];
         if self.rejected.is_some() {
             l.push(red("Your last edit was refused; e reopens it.".into()));
         }
-        f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), area);
+        // Rows are cut at the edge, not wrapped, so the list keeps its shape.
+        let n = (rows.len() as u16 + 1).min(area.height);
+        let [list, help] =
+            Layout::vertical([Constraint::Length(n), Constraint::Min(0)]).areas(area);
+        f.render_widget(Paragraph::new(rows), list);
+        f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), help);
     }
 
     fn ago(&self, at: &str) -> Option<String> {
@@ -1019,7 +1023,8 @@ mod tests {
             std::fs::write(&path, &got).unwrap();
         }
         let want = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| panic!("no {path:?}; run with UPDATE_SNAPSHOTS=1"));
+            .unwrap_or_else(|_| panic!("no {path:?}; run with UPDATE_SNAPSHOTS=1"))
+            .replace('\r', ""); // a Windows checkout may turn \n into \r\n
         assert_eq!(
             got, want,
             "{name} differs from {path:?}; UPDATE_SNAPSHOTS=1 rewrites it"
@@ -1056,6 +1061,26 @@ mod tests {
         snapshot("daemon_down", &a);
     }
 
+    /// At the minimum size each screen's essentials are still on it, keys included.
+    #[test]
+    fn essentials_fit_the_minimum_size() {
+        let (mut a, c) = app(true);
+        for (tab, want) in [
+            ('1', "declared: none"),
+            ('2', "14.105000 MHz"),
+            ('3', "line 40"),
+            ('4', "per key."),
+            ('5', "rig.poll_s"),
+        ] {
+            key(&mut a, &c, KeyCode::Char(tab));
+            for (w, h) in [(MIN_W, MIN_H), (80, 24)] {
+                let s = render(&a, w, h);
+                assert!(s.contains(want), "{tab} {w}x{h}: no {want:?} in\n{s}");
+                assert!(s.contains("q quit"), "{tab} {w}x{h}:\n{s}");
+            }
+        }
+    }
+
     #[test]
     fn never_panics_at_any_size() {
         for up in [true, false] {
@@ -1064,7 +1089,7 @@ mod tests {
                 key(&mut a, &c, KeyCode::Char(tab));
                 key(&mut a, &c, KeyCode::Home);
                 for w in [0, 1, 2, 10, 59, 60, 61, 80, 250] {
-                    for h in [0, 1, 2, 5, 15, 16, 17, 24, 80] {
+                    for h in [0, 1, 2, 5, 19, 20, 21, 24, 80] {
                         let s = render(&a, w, h);
                         if (w < MIN_W || h < MIN_H) && w >= 20 && h >= 5 {
                             assert!(s.contains("Terminal too small"), "{w}x{h}");
@@ -1203,6 +1228,11 @@ mod tests {
             json!({"set": {"beacon.report_frequency": false}})
         );
         assert!(a.msg.as_ref().unwrap().0);
+        // Empty sends nothing (a value can't be unset from here).
+        c.borrow_mut().clear();
+        a.edit = Some(" ".into());
+        key(&mut a, &c, KeyCode::Enter);
+        assert!(c.borrow().is_empty());
         // A string stays a string.
         a.sel = 6;
         key(&mut a, &c, KeyCode::Enter);
