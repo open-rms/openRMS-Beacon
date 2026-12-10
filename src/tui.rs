@@ -66,6 +66,12 @@ pub enum Action {
 
 pub const STATES: [&str; 3] = ["down", "offline", "ok"];
 
+/// What a declared state does to the listings (TUI and GUI).
+pub const DECLARE_HELP: &str = "While marked, an openRMS listing leaves the Winlink feed (Pat's \
+    list); a claimed Winlink listing leaves it only if your callsign is verified, else the mark \
+    shows on the openRMS site only. Send again to renew. Needs gateways:write; 30 changes an \
+    hour per key.";
+
 /// The scalars the Config screen edits, with a short explanation.
 pub const KEYS: [(&str, &str); 8] = [
     ("beacon.heartbeat_s", "seconds between periodic heartbeats"),
@@ -283,25 +289,27 @@ impl App {
             Tab::Declare => self.until = text,
             // Empty: nothing to send (a value can't be unset from here).
             Tab::Config if text.trim().is_empty() => {}
-            Tab::Config => {
-                let key = KEYS[self.sel].0;
-                // As `config set`: JSON if it parses (numbers, true/false), else a string.
-                let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
-                self.msg = Some(match req("config.set", json!({"set": {key: v}})) {
-                    Ok(r) => match r["reload"]["error"].as_str() {
-                        Some(e) => (false, format!("saved {key}, but the reload failed: {e}")),
-                        None => (true, format!("saved {key} and reloaded")),
-                    },
-                    Err(e) => (false, err_text(e)),
-                });
-                self.refresh(req, now, false);
-            }
+            Tab::Config => self.set_value(KEYS[self.sel].0, text, req, now),
             _ => {}
         }
     }
 
+    /// One config value through `config.set`, as `config set` takes it: JSON if it parses
+    /// (numbers, true/false), else a string.
+    pub fn set_value(&mut self, key: &str, text: String, req: &mut Req, now: u64) {
+        let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        self.msg = Some(match req("config.set", json!({"set": {key: v}})) {
+            Ok(r) => match r["reload"]["error"].as_str() {
+                Some(e) => (false, format!("saved {key}, but the reload failed: {e}")),
+                None => (true, format!("saved {key} and reloaded")),
+            },
+            Err(e) => (false, err_text(e)),
+        });
+        self.refresh(req, now, false);
+    }
+
     /// Declare `down|offline` (with note and until) or clear (`ok`), through the daemon.
-    fn submit(&mut self, state: &str, req: &mut Req, now: u64) {
+    pub fn submit(&mut self, state: &str, req: &mut Req, now: u64) {
         let until = match self.until.trim() {
             "" => None,
             _ if state == "ok" => None,
@@ -323,7 +331,7 @@ impl App {
     }
 
     /// A config value as TOML text, from the file the daemon reads.
-    fn value(&self, key: &str) -> Option<String> {
+    pub fn value(&self, key: &str) -> Option<String> {
         let doc: toml::Table = self.cfg_toml.parse().ok()?;
         let (sect, name) = key.split_once('.')?;
         Some(match doc.get(sect)?.get(name)? {
@@ -345,19 +353,28 @@ impl App {
                 (false, format!("editor: {e}"))
             }
             Ok(t) if t == self.cfg_toml => (true, "no change".into()),
-            Ok(t) => match req("config.set", json!({"toml": t})) {
-                Ok(r) => match r["reload"]["error"].as_str() {
-                    Some(e) => (false, format!("saved, but the reload failed: {e}")),
-                    None => (true, "saved and reloaded".into()),
-                },
-                Err(e) => {
-                    self.rejected = Some(t);
-                    (
-                        false,
-                        format!("not saved: {} (e reopens your text)", err_text(e)),
-                    )
-                }
+            Ok(t) => {
+                self.save_toml(t, req, now);
+                return;
+            }
+        });
+        self.refresh(req, now, false);
+    }
+
+    /// The whole file through `config.set`; refused text is kept in `rejected`.
+    pub fn save_toml(&mut self, t: String, req: &mut Req, now: u64) {
+        self.msg = Some(match req("config.set", json!({"toml": t})) {
+            Ok(r) => match r["reload"]["error"].as_str() {
+                Some(e) => (false, format!("saved, but the reload failed: {e}")),
+                None => (true, "saved and reloaded".into()),
             },
+            Err(e) => {
+                self.rejected = Some(t);
+                (
+                    false,
+                    format!("not saved: {} (e reopens your text)", err_text(e)),
+                )
+            }
         });
         self.refresh(req, now, false);
     }
@@ -444,7 +461,18 @@ impl App {
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
-        let Some(s) = &self.snap else { return };
+        f.render_widget(
+            Paragraph::new(self.status_lines()).wrap(Wrap { trim: false }),
+            area,
+        );
+    }
+
+    /// The Status screen as lines (TUI and GUI); red/yellow mark errors/warnings, and the words
+    /// say the same.
+    pub fn status_lines(&self) -> Vec<Line<'static>> {
+        let Some(s) = &self.snap else {
+            return Vec::new();
+        };
         let mut l = vec![
             Line::raw(format!(
                 "{}  up since {}",
@@ -544,11 +572,16 @@ impl App {
                 ));
             }
         }
-        f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), area);
+        l
     }
 
-    fn draw_channels(&self, f: &mut Frame, area: Rect) {
-        let Some(s) = &self.snap else { return };
+    /// The Channels screen: lines above the table, then rows (current?, node, modem,
+    /// frequency, host).
+    #[allow(clippy::type_complexity)]
+    pub fn channels_view(&self) -> (Vec<Line<'static>>, Vec<(bool, [String; 4])>) {
+        let Some(s) = &self.snap else {
+            return Default::default();
+        };
         let mut head = vec![match (
             s["reporting"]["frequency"].as_bool(),
             s["rig"]["frequencyHz"].as_u64(),
@@ -589,21 +622,33 @@ impl App {
                 ));
             }
             for c in n["channels"].as_array().into_iter().flatten() {
-                let cur = c["current"] == true;
-                let row = Row::new(vec![
-                    if cur { ">" } else { "" }.to_string(),
-                    text(&n["callsign"]),
-                    text(&c["modem"]),
-                    c["frequencyHz"].as_u64().map(mhz).unwrap_or("-".into()),
-                    c["host"].as_str().unwrap_or("(default port)").to_string(),
-                ]);
-                rows.push(if cur {
+                rows.push((
+                    c["current"] == true,
+                    [
+                        text(&n["callsign"]),
+                        text(&c["modem"]),
+                        c["frequencyHz"].as_u64().map(mhz).unwrap_or("-".into()),
+                        c["host"].as_str().unwrap_or("(default port)").to_string(),
+                    ],
+                ));
+            }
+        }
+        (head, rows)
+    }
+
+    fn draw_channels(&self, f: &mut Frame, area: Rect) {
+        let (head, rows) = self.channels_view();
+        let rows: Vec<Row> = rows
+            .into_iter()
+            .map(|(cur, [a, b, c, d])| {
+                let row = Row::new(vec![if cur { ">" } else { "" }.to_string(), a, b, c, d]);
+                if cur {
                     row.style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
                 } else {
                     row
-                });
-            }
-        }
+                }
+            })
+            .collect();
         let hl = (head.len() as u16 + 1).min(area.height);
         let [top, table] =
             Layout::vertical([Constraint::Length(hl), Constraint::Min(0)]).areas(area);
@@ -680,15 +725,9 @@ impl App {
             "offline" => "< offline >",
             _ => "< ok (clear the mark) >",
         };
-        let preview = if STATES[self.state] == "ok" {
-            Line::raw("        ok clears the mark; note and until are not used")
-        } else if self.until.trim().is_empty() {
-            Line::raw("        empty: Atlas's default, 72 hours")
-        } else {
-            match crate::when::until(&self.until, self.now) {
-                Ok(u) => Line::raw(format!("        = {u}")),
-                Err(e) => red(format!("        {e}")),
-            }
+        let preview = match self.until_preview() {
+            Ok(t) => Line::raw(format!("        {t}")),
+            Err(e) => red(format!("        {e}")),
         };
         let mut l = vec![
             Line::raw("Mark this gateway down on Atlas, through the beacon."),
@@ -698,21 +737,29 @@ impl App {
             preview,
             Line::raw("        6h, 3d, 2026-12-12, 2026-12-12T18:00 (local), ...Z"),
         ];
-        match self.atlas.first().map(|(_, r)| r) {
-            Some(Ok(g)) => l.push(declared_line(&g["declared"])),
-            Some(Err(e)) => l.push(red(format!("  Atlas: {e}"))),
-            None => {}
-        }
-        l.extend([
-            Line::raw(""),
-            Line::raw(
-                "While marked, an openRMS listing leaves the Winlink feed (Pat's list); a \
-                 claimed Winlink listing leaves it only if your callsign is verified, else the \
-                 mark shows on the openRMS site only. Send again to renew. Needs gateways:write; \
-                 30 changes an hour per key.",
-            ),
-        ]);
+        l.extend(self.declared_now());
+        l.extend([Line::raw(""), Line::raw(DECLARE_HELP)]);
         f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), area);
+    }
+
+    /// What `until` means right now, or why it won't do.
+    pub fn until_preview(&self) -> Result<String, String> {
+        if STATES[self.state] == "ok" {
+            Ok("ok clears the mark; note and until are not used".into())
+        } else if self.until.trim().is_empty() {
+            Ok("empty: Atlas's default, 72 hours".into())
+        } else {
+            crate::when::until(&self.until, self.now).map(|u| format!("= {u}"))
+        }
+    }
+
+    /// Atlas's current declared state for the (first) node, if known.
+    pub fn declared_now(&self) -> Option<Line<'static>> {
+        match self.atlas.first().map(|(_, r)| r) {
+            Some(Ok(g)) => Some(declared_line(&g["declared"])),
+            Some(Err(e)) => Some(red(format!("  Atlas: {e}"))),
+            None => None,
+        }
     }
 
     fn draw_config(&self, f: &mut Frame, area: Rect) {
@@ -793,6 +840,19 @@ pub fn atlas_worker(
         let _ = tx.send(fetch_atlas(&mut req, &callsigns));
     });
     rx
+}
+
+/// Take the worker's answer if it came, and start one for callsigns that are due.
+pub fn pump_atlas(app: &mut App, worker: &mut Option<std::sync::mpsc::Receiver<AtlasView>>) {
+    if let Some(v) = worker.as_ref().and_then(|w| w.try_recv().ok()) {
+        app.atlas = v;
+        *worker = None;
+    }
+    if worker.is_none() {
+        if let Some(cs) = app.atlas_due.take() {
+            *worker = Some(atlas_worker(cs, crate::ipc::request));
+        }
+    }
 }
 
 fn span(s: i64) -> String {
@@ -942,15 +1002,7 @@ pub fn run() -> anyhow::Result<()> {
                 app.refresh(&mut req, crate::unix_now(), false);
                 last = Instant::now();
             }
-            if let Some(v) = worker.as_ref().and_then(|w| w.try_recv().ok()) {
-                app.atlas = v;
-                worker = None;
-            }
-            if worker.is_none() {
-                if let Some(cs) = app.atlas_due.take() {
-                    worker = Some(atlas_worker(cs, crate::ipc::request));
-                }
-            }
+            pump_atlas(&mut app, &mut worker);
         }
     })();
     ratatui::restore();
