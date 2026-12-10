@@ -58,14 +58,61 @@ With the desktop build, `service install` also starts the tray at desktop login 
 
 ## Windows
 
-Unpack the zip, put `openrms-beacon.exe` somewhere permanent, create
-`%APPDATA%\openrms-beacon\beacon.toml` from `beacon.example.toml`, and sign in (below). Run it at
-log on with Task Scheduler (VARA and rigctld usually run only while you are logged in) or as a
-service with WinSW: see `packaging/windows/README.md` in the release archive. The control
-socket is Linux-only for now, so on Windows `status`, `logs`, `reload`, the terminal view, the
-tray and the window can't reach a running beacon yet (they show it as not running);
-`channels` commands change the file directly (restart the beacon to use them), and `channels
-pull`/`push` and `status down|ok` work directly with the key.
+The beacon installs as a Windows service. From PowerShell (it asks UAC for an administrator
+unless it already is one):
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1 -Callsign N0CALL-10 -KeyFile .\key.txt
+powershell -ExecutionPolicy Bypass -File install.ps1 -FromFile .\openrms-beacon.exe -Callsign N0CALL-10   # offline
+```
+
+`install.ps1` downloads the zip for this machine (`-Gui` for the desktop build, `-Version` to pin),
+checks it against `sha256sums.txt`, adds `%ProgramFiles%\openrms-beacon` to the machine PATH and
+runs `openrms-beacon service install --yes` with your options: `-Callsign`, `-AtlasUrl`, `-Rigctld`,
+`-Config`, `-KeyFile`, `-KeyFromEnv`, `-NoStart`, `-NoEnable`, `-NoGuiAutostart`, `-DryRun`, `-Json`.
+`-KeyFromEnv` works only from a PowerShell that is already elevated (the UAC copy can't see your
+variables, and the key never goes on a command line). Without the script, from an elevated
+terminal, `openrms-beacon service install --yes --callsign N0CALL-10 ...` takes the same flags as
+on Linux (not `--user`). Not an administrator: it refuses with exit code 2.
+
+What it sets up:
+
+| What | Where |
+|---|---|
+| program | `%ProgramFiles%\openrms-beacon\openrms-beacon.exe` |
+| config, log, control file | `%ProgramData%\openrms-beacon\` (`beacon.toml`, `logs\beacon.log`, `ctl`) |
+| key | `%ProgramData%\openrms-beacon\private\key` |
+| service | `openrms-beacon`, runs as LocalService, starts at boot (`--no-enable`: on demand), restarts after a crash |
+
+Folder permissions: SYSTEM and Administrators full control, LocalService modify, local Users read
+(the config folder) or nothing (`private`, the key). If `%ProgramData%\openrms-beacon` already
+exists and Administrators don't own it, the install refuses: any user can create folders there, so
+check and remove it first. An existing `beacon.toml` is kept and trusted (it says where the key is
+sent).
+
+**Who can control it.** Local users may start, stop and query the service (its security
+descriptor, `sc sdshow openrms-beacon`, grants interactive users start, stop and pause; changing
+the service stays with administrators), and may read the `ctl` file, so the tray, `status`,
+`logs`, `config set`, `channels` and `status down` work without UAC. The trade-off: any local
+user can change the beacon's settings (not `atlas.url` or the key file) and declare the gateway's
+state. The key itself is never reachable through the control channel. Changing "start at boot"
+(`service enable|disable`) needs an administrator.
+
+`service start|stop|restart|enable|disable|status` and `service uninstall [--purge]` work as on
+Linux. `--purge` also removes config, key, logs, the program and its PATH entry.
+
+**VARA, Winlink Express, Trimode and rigctld can keep running in your desktop session.** The
+service only connects to them over TCP on 127.0.0.1, which works across sessions.
+
+Signing in for the service: in an elevated terminal, `openrms-beacon --config
+"%ProgramData%\openrms-beacon\beacon.toml" login`. The window's sign-in page can do it only when
+the window runs as an administrator, since only administrators can write the key's folder.
+
+Not a service: `openrms-beacon run` in your own session works too (Task Scheduler at log on; see
+`packaging/windows/README.md`); its control file is `%LOCALAPPDATA%\openrms-beacon\ctl`.
+
+On a new Windows machine, SmartScreen may warn about the unsigned program (**More info, Run
+anyway**), and Defender may scan it on first run.
 
 ## The key
 

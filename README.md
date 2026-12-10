@@ -73,8 +73,8 @@ changed (the old config is kept as `.bak`) and restart the service. `--dry-run` 
 action and changes nothing; `--json` prints one object (never the key). Exit codes: 0 done (also
 with `--no-start`), 1 failed, 2 refused (no `--yes`, not root, a missing flag), 3 installed but
 not running (no key yet, or it failed to start: `journalctl -u openrms-beacon`).
-`--no-gui-autostart` is accepted for scripts; there is no GUI build yet. Windows and macOS: not
-yet (exit 3).
+Windows: the same command from an elevated terminal installs a Windows service, or use
+`install.ps1`; see [docs/install.md](docs/install.md#windows). macOS: not a target.
 
 ### By hand
 
@@ -213,9 +213,11 @@ answering, then sends heartbeats without it.
 
 ## Control a running beacon
 
-`run` listens on a local control socket (Linux; Windows comes later):
-`/run/openrms-beacon/ctl.sock` for the systemd service (members of the `openrms-beacon` group may
-use it), else `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`. `OPENRMS_BEACON_SOCKET` overrides.
+`run` listens on a local control socket: `/run/openrms-beacon/ctl.sock` for the systemd service
+(members of the `openrms-beacon` group may use it), else `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`;
+`OPENRMS_BEACON_SOCKET` overrides. Windows: loopback TCP with a random token, whose port and token
+are in `%ProgramData%\openrms-beacon\ctl` (the service; local users may read it) or
+`%LOCALAPPDATA%\openrms-beacon\ctl` (`run`); `OPENRMS_BEACON_CTL` overrides (any OS).
 
 ```
 openrms-beacon status                 # last heartbeat per node, key expiry, rigctld, detection
@@ -274,5 +276,6 @@ Running in the background:
 
 - Linux: `packaging/systemd/openrms-beacon.service` (install steps in the file; logs in journald)
 - macOS: `packaging/launchd/dev.openrms.beacon.plist` (logs in `~/Library/Logs/openrms-beacon/`)
-- Windows: Task Scheduler at log on (default, since VARA and rigctld usually run only while you
-  are logged in) or the WinSW service; see `packaging/windows/README.md`.
+- Windows: the Windows service (`service install`, or `install.ps1`; VARA and rigctld may run in
+  your desktop session, it only needs TCP to 127.0.0.1), or Task Scheduler at log on; see
+  `packaging/windows/README.md`.

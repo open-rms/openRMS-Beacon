@@ -99,7 +99,7 @@ Decisions (coordinator, user-confirmed): one shipped binary `openrms-beacon`. Ca
 adds a tray and an egui window to the same binary (`tray` and `gui` subcommands exist only in that
 build); the default build is daemon + CLI + TUI (feature `tui`, default on), never pulls GUI crates, and must build and
 test on rustc 1.85.1. "Start on boot" is the daemon/service; "start the tray at login" is
-separate. Windows gets a real Windows Service in a later phase. The daemon may rewrite its own
+separate. Windows has a real Windows Service (phase 6). The daemon may rewrite its own
 config atomically. One daemon may serve several nodes (state is per node; config still allows one
 `[[node]]` until the 120/h per-key heartbeat budget is shared between nodes).
 
@@ -107,7 +107,7 @@ config atomically. One daemon may serve several nodes (state is per node; config
 `{"id","method","params"}`, response `{"id","ok":true,"result"}` / `{"id","ok":false,"error"}`.
 Unix socket `$RUNTIME_DIRECTORY/ctl.sock` (systemd: `/run/openrms-beacon/ctl.sock`, group
 `openrms-beacon`, 0660) or `$XDG_RUNTIME_DIR/openrms-beacon/ctl.sock`; `OPENRMS_BEACON_SOCKET`
-overrides. Windows: loopback TCP plus a token file, stub only. Methods: `status`, `config.get`
+overrides. Windows (phase 6): loopback TCP plus a token file (below). Methods: `status`, `config.get`
 (file text; the key is never in it), `config.set` (`{set:{dotted:value}}` or `{toml}`; validated;
 refuses `atlas.url`, `atlas.issuer`, `atlas.key_file`; atomic with `.bak`; then reload), `reload`
 (keeps each unchanged node's limiter: no burst), `logs.tail {n}`, `check`, `state.get`,
@@ -116,8 +116,8 @@ optional `node` (callsign or index, default the first). CLI: `status [--json]`,
 `status down|offline|ok [--note --until --node]`, `logs -n`, `reload`, `config get|set`; exit 3
 when no daemon answers.
 
-**Headless installer** (phase 1b: built for Linux systemd, system and `--user`; Windows and macOS
-say "not implemented yet", exit 3). Changes from the design below: `--no-start` exits 0 (it is
+**Headless installer** (phase 1b: built for Linux systemd, system and `--user`; Windows in phase 6;
+macOS says "not implemented", exit 3). Changes from the design below: `--no-start` exits 0 (it is
 the requested outcome; the JSON says why it isn't running), a missing key exits 3; `--root <dir>`
 installs under a fake root and runs no commands (tests); the global `--config` is the file to
 install; the polkit rule covers start/stop/restart only (polkit can't scope enable/disable to one
@@ -160,7 +160,7 @@ openrms-beacon service status [--json]
   `--version`, default latest), verifies the checksum (`sha256sum` or `shasum -a 256`; mismatch is
   fatal), installs the binary to `/usr/local/bin` (or `~/.local/bin` with `--user`), then runs
   `openrms-beacon service install` with the remaining flags passed through. `install.ps1`: the
-  same for Windows once the Windows Service exists (stub with the plan until then).
+  same for Windows (phase 6).
 
 ## TUI (phase 2, 2026-12-09)
 `openrms-beacon tui` (`src/tui.rs`, feature `tui`, default on): ratatui 0.29 with its crossterm
@@ -214,6 +214,54 @@ declare, config set/save), so both say the same things.
   - *Unmaintained*: paste (via ratatui: default build), proc-macro-error (glib-macros),
     ttf-parser (egui fonts), zbus_names / zvariant / zvariant_derive (accesskit); gui build except
     paste.
+
+## Windows service and control channel (phase 6, 2026-12-09)
+- **Control channel** (`src/ipc.rs`, portable): the daemon binds 127.0.0.1:0 and writes
+  `port\ntoken\n` (256 random bits from ring, hex) to `%ProgramData%\openrms-beacon\ctl` (service)
+  or `%LOCALAPPDATA%\openrms-beacon\ctl` (`run`), via a temp file and rename; removed on a clean
+  stop; it refuses to start if a live beacon answers there. Each connection's first line is the
+  token (read with a 10 s timeout and a length cap, compared in constant time); a wrong one gets
+  `{"ok":false,"error":"bad token"}` and the connection closes. Non-loopback peers are dropped.
+  Then the same JSON protocol as the Unix socket (one shared loop). Clients try each file and
+  treat a refused connection or token as "no beacon there". `OPENRMS_BEACON_CTL` selects it on any
+  OS, so Linux CI tests it end to end. The token is never logged (tested).
+- **Decided:** the service's ctl file is readable by local Users (the tray needs it without UAC).
+  So any local user can change config (not `atlas.url`, `atlas.issuer`, `atlas.key_file`) and
+  declare state; the key is never reachable through the channel.
+- **Service** (`src/winsvc.rs`, windows-service =0.8.1, rustc 1.71, cfg(windows) only): `run
+  --service` enters the SCM dispatcher; RUNNING is reported before any network call; Stop and
+  Shutdown set a flag the 1 s loop checks. Atlas lookups are retried every 60 s in service mode; a
+  config or key error ends with STOPPED and service-specific code 1 (no restart loop: failure
+  actions only fire on a crash). Log also to `%ProgramData%\openrms-beacon\logs\beacon.log`
+  (1 MiB, one `.1`). Runs as LocalService.
+- **Installer** (`src/winplan.rs`, a pure planner compiled for Windows and tests; the system side in
+  winsvc.rs): flags + %ProgramFiles% + %ProgramData% + probed facts in, steps out; `--root` drops
+  the drive and puts files under the fake root. Program in `%ProgramFiles%\openrms-beacon`; data
+  folder: owner Administrators, protected DACL, SYSTEM F, Administrators F, LocalService M, Users RX
+  (OI)(CI); `private\` (the key) the same without Users, set first and before the key is written
+  (renewal's temp file inherits it). Well-known SIDs only. A data folder owned by anyone but
+  Administrators/SYSTEM is refused (users can pre-create folders in ProgramData); ACL drift on our
+  own is repaired; idempotence by comparing `Get-Acl`'s SDDL. `sc create` (quoted binPath with
+  `--config`, `obj= NT AUTHORITY\LocalService`), `description`, `failure` (restart 5 s/5 s/60 s, reset
+  1 day), `sdset`:
+  `D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)`,
+  the default plus interactive users start/stop/pause. Never DC (change config) for users: binPath
+  would then run anything as LocalService. Upgrade: stop, wait for STOPPED (queried through the
+  service API, not localized `sc` text), replace (rename aside if locked), start. Not admin (`net
+  session`): exit 2; `--user`: exit 2. Uninstall `--purge` removes data, program and the PATH entry;
+  run from the installed copy, the folder goes a few seconds after exit (detached `cmd /c`).
+- enable/disable = start type auto/demand (admin; a running service keeps running). The tray
+  starts/stops directly and asks UAC for "Start on boot" (runs our own `service enable|disable`
+  elevated). The tray's HKCU Run autostart is unchanged. The window's sign-in can write the
+  service's key only when elevated.
+- `install.ps1`: self-elevating; download + sha256sums.txt check, or `-FromFile`; machine PATH
+  (unexpanded, REG_EXPAND_SZ); then `service install --yes`. `-KeyFromEnv` only when already
+  elevated (UAC starts a fresh environment; never argv). CI: PSScriptAnalyzer (advisory) and a
+  non-blocking `windows-service` job that installs, controls and purges the real service against
+  a Python mock Atlas.
+- **Only verifiable on a real machine:** the LocalService service reaching rigctld/VARA running in
+  a user session (should work: loopback TCP crosses sessions), the tray in the overflow area,
+  SmartScreen/Defender on the unsigned exe, and UAC prompts from the tray and install.ps1.
 
 ## Milestones
 - **v0.1**: config + pasted key, rigctld `f` poll, heartbeat (frequency, modem, busy, software),
