@@ -91,6 +91,10 @@ pub struct App {
     /// Per node callsign: Atlas's view (`state.get`) or why it failed.
     pub atlas: Vec<(String, Result<Value, String>)>,
     atlas_at: Option<u64>,
+    /// Leave `state.get` to the caller (a worker thread): refresh only names the callsigns due
+    /// in `atlas_due`, so a slow Atlas never stalls the screen.
+    pub atlas_async: bool,
+    pub atlas_due: Option<Vec<String>>,
     pub logs: Vec<String>,
     /// Log lines scrolled back from the end; 0 follows.
     pub back: usize,
@@ -120,6 +124,8 @@ impl App {
             down: None,
             atlas: Vec::new(),
             atlas_at: None,
+            atlas_async: false,
+            atlas_due: None,
             logs: Vec::new(),
             back: 0,
             msg: None,
@@ -163,18 +169,23 @@ impl App {
         // A daemon that just started has no nodes in its snapshot until its first tick.
         if atlas || stale || self.atlas.len() != self.nodes().len() {
             self.atlas_at = Some(now);
-            self.atlas = self
+            let cs: Vec<String> = self
                 .nodes()
                 .iter()
-                .map(|n| {
-                    let cs = n["callsign"].as_str().unwrap_or_default().to_string();
-                    let r = req("state.get", json!({"node": cs})).map_err(|e| match e {
-                        CallError::Failed(e) => e,
-                        CallError::NoDaemon(_) => "the beacon stopped answering".into(),
-                    });
-                    (cs, r)
-                })
+                .map(|n| n["callsign"].as_str().unwrap_or_default().to_string())
                 .collect();
+            if self.atlas_async {
+                if self.atlas.len() != cs.len() {
+                    // Placeholders until the worker answers, so this isn't asked again at once.
+                    self.atlas = cs
+                        .iter()
+                        .map(|c| (c.clone(), Err("asking Atlas...".into())))
+                        .collect();
+                }
+                self.atlas_due = Some(cs);
+            } else {
+                self.atlas = fetch_atlas(req, &cs);
+            }
         }
     }
 
@@ -756,6 +767,34 @@ impl Default for App {
     }
 }
 
+/// Atlas's view of each node, through the daemon (`state.get`).
+pub fn fetch_atlas(req: &mut Req, callsigns: &[String]) -> Vec<(String, Result<Value, String>)> {
+    callsigns
+        .iter()
+        .map(|cs| {
+            let r = req("state.get", json!({"node": cs})).map_err(|e| match e {
+                CallError::Failed(e) => e,
+                CallError::NoDaemon(_) => "the beacon stopped answering".into(),
+            });
+            (cs.clone(), r)
+        })
+        .collect()
+}
+
+pub type AtlasView = Vec<(String, Result<Value, String>)>;
+
+/// `fetch_atlas` on a thread of its own; the answer arrives on the returned channel.
+pub fn atlas_worker(
+    callsigns: Vec<String>,
+    mut req: impl FnMut(&str, Value) -> Result<Value, CallError> + Send + 'static,
+) -> std::sync::mpsc::Receiver<AtlasView> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_atlas(&mut req, &callsigns));
+    });
+    rx
+}
+
 fn span(s: i64) -> String {
     let s = s.max(0);
     match s {
@@ -876,7 +915,9 @@ fn edit_text(editor: &str, text: &str) -> std::io::Result<String> {
 pub fn run() -> anyhow::Result<()> {
     let mut req = |m: &str, p: Value| crate::ipc::request(m, p);
     let mut app = App::new();
+    app.atlas_async = true;
     app.refresh(&mut req, crate::unix_now(), true);
+    let mut worker: Option<std::sync::mpsc::Receiver<AtlasView>> = None;
     // try_init enters raw mode and the alternate screen, and restores both on a panic.
     let mut term = ratatui::try_init()?;
     let r = (|| -> std::io::Result<()> {
@@ -898,10 +939,17 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             if last.elapsed() >= REFRESH {
-                // shortcut: refresh blocks the loop; once a minute it waits on Atlas
-                // (state.get). Move it to a thread if that ever feels sluggish.
                 app.refresh(&mut req, crate::unix_now(), false);
                 last = Instant::now();
+            }
+            if let Some(v) = worker.as_ref().and_then(|w| w.try_recv().ok()) {
+                app.atlas = v;
+                worker = None;
+            }
+            if worker.is_none() {
+                if let Some(cs) = app.atlas_due.take() {
+                    worker = Some(atlas_worker(cs, crate::ipc::request));
+                }
             }
         }
     })();
@@ -1286,6 +1334,35 @@ mod tests {
         assert_eq!(gets(&c), 1);
         key(&mut a, &c, KeyCode::Char('r'));
         assert_eq!(gets(&c), 2);
+    }
+
+    /// The terminal loop's mode: refresh never calls state.get itself, and the worker answers
+    /// on its own thread while the caller carries on.
+    #[test]
+    fn atlas_off_the_ui_thread() {
+        let calls = Calls::default();
+        let mut a = App::new();
+        a.atlas_async = true;
+        a.refresh(&mut fake(&calls, true), now(), true);
+        assert!(calls.borrow().iter().all(|(m, _)| m != "state.get"));
+        let due = a.atlas_due.take().expect("callsigns due");
+        assert_eq!(due, ["N0CALL-10"]);
+        assert!(a.atlas[0].1.is_err(), "placeholder until the answer");
+        let slow = |m: &str, _p: Value| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(json!({"method": m, "status": "online"}))
+        };
+        let t0 = Instant::now();
+        let rx = atlas_worker(due, slow);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "the caller isn't held up"
+        );
+        assert!(rx.try_recv().is_err());
+        // Keys still work while Atlas is slow.
+        assert_eq!(key(&mut a, &calls, KeyCode::Char('q')), Action::Quit);
+        let v = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(v[0].1.as_ref().unwrap()["status"], "online");
     }
 
     #[cfg(unix)]
