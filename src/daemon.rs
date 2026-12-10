@@ -388,6 +388,11 @@ impl Beacon {
                 let i = self.node(params)?;
                 let want = params["diff"].as_array().cloned();
                 self.push(i, params["apply"] == true, want.as_deref())
+                    .map_err(|e| match e {
+                        Push::Refused(m) => m,
+                        Push::Atlas(Fail::Status(409, msg, _)) => format!("Atlas refused: {msg}"),
+                        Push::Atlas(f) => state_error(f),
+                    })
             }
             "state.get" => {
                 let i = self.node(params)?;
@@ -475,7 +480,8 @@ impl Beacon {
             } else {
                 match self.push(i, true, None) {
                     Ok(_) => Ok(()),
-                    Err(e) => {
+                    Err(Push::Atlas(f)) => Err(f),
+                    Err(Push::Refused(e)) => {
                         log!("{cs}: channel push stopped until the next reload: {e}");
                         self.nodes[i].sync_stopped = Some(e);
                         Ok(())
@@ -485,7 +491,7 @@ impl Beacon {
             let st = &mut self.nodes[i];
             match r {
                 Ok(()) => st.next_sync = Some(now + every),
-                Err(Fail::Status(code @ (401 | 403 | 404), msg, _)) => {
+                Err(Fail::Status(code @ (400 | 401 | 403 | 404 | 409), msg, _)) => {
                     log!("{cs}: channel sync stopped until the next reload: Atlas {code}: {msg}");
                     st.sync_stopped = Some(format!("Atlas {code}: {msg}"));
                 }
@@ -499,28 +505,28 @@ impl Beacon {
 
     /// Config -> Atlas for node `i` (see channels.rs for the rule). `apply` false: only the
     /// plan. `want`: the diff the caller was shown; if Atlas changed since, nothing is written.
-    fn push(&mut self, i: usize, apply: bool, want: Option<&[Value]>) -> Result<Value, String> {
+    fn push(&mut self, i: usize, apply: bool, want: Option<&[Value]>) -> Result<Value, Push> {
         let id = self.nodes[i].id.clone();
-        let g = self.client.get_state(&id).map_err(state_error)?;
+        let g = self.client.get_state(&id).map_err(Push::Atlas)?;
         self.nodes[i].read_only = g.channels_read_only;
         let (body, plan) =
-            channels::plan_push(&self.cfg.node[i].channel, &g.channels, g.channels_read_only)?;
+            channels::plan_push(&self.cfg.node[i].channel, &g.channels, g.channels_read_only)
+                .map_err(Push::Refused)?;
         let diff: Vec<Value> = plan.diff.iter().map(|l| json!(l)).collect();
         if want.is_some_and(|w| w != diff.as_slice()) {
-            return Err("Atlas's channels changed since that preview; look again".into());
+            return Err(Push::Refused(
+                "Atlas's channels changed since that preview; look again".into(),
+            ));
         }
         let mut out =
             json!({"node": self.cfg.node[i].callsign, "diff": diff, "changed": plan.changed});
         if apply && plan.changed {
-            let r = self.client.put_channels(&id, &body).map_err(|e| match e {
-                Fail::Status(409, msg, _) => format!("Atlas refused: {msg}"),
-                e => state_error(e),
-            })?;
+            let r = self.client.put_channels(&id, &body).map_err(Push::Atlas)?;
             if r["removed"].as_u64().unwrap_or(0) != 0 {
-                return Err(format!(
+                return Err(Push::Refused(format!(
                     "Atlas removed {} channel(s) it should have kept; stopping",
                     r["removed"]
-                ));
+                )));
             }
             log!(
                 "{}: pushed channels to Atlas: {} added, {} updated",
@@ -532,6 +538,12 @@ impl Beacon {
         }
         Ok(out)
     }
+}
+
+/// Why a push didn't happen: Atlas's answer (retried or not by status), or a local refusal.
+enum Push {
+    Atlas(Fail),
+    Refused(String),
 }
 
 fn state_error(e: Fail) -> String {
