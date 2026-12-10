@@ -52,6 +52,9 @@ sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # offline
 sh install.sh --user --version X.Y.Z --callsign N0CALL-10              # no root: a user service
 ```
 
+Without `--version` it installs the latest release, or the newest pre-release while there is
+no full release yet.
+
 The installer is in the binary, so the same works without the script:
 
 ```

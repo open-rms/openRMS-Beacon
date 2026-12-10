@@ -23,6 +23,15 @@ function Beats { if (Test-Path $beats) { @(Get-Content $beats).Count } else { 0 
 
 $mock = Start-Process python -ArgumentList "$PSScriptRoot\mock_atlas.py", $port, $beats -PassThru -NoNewWindow
 try {
+    # No -Version and only pre-releases: releases/latest 404s, the newest pre-release is used
+    # (the download then fails: the mock has no zip).
+    $up = Wait-Until { try { Invoke-RestMethod "http://127.0.0.1:$port/api/v1/me/gateways" | Out-Null; $true } catch { $false } } 20
+    Check $up "mock Atlas up"
+    $env:OPENRMS_BEACON_API = "http://127.0.0.1:$port/gh"
+    $o = & "$PSScriptRoot\..\..\install.ps1" -NoService -BaseUrl "http://127.0.0.1:$port/dl" 2>&1 | Out-String
+    Remove-Item Env:OPENRMS_BEACON_API
+    Check ($o -match "downloading openrms-beacon-9\.9\.9-windows-x86_64\.zip") "install.ps1 falls back to the newest pre-release: $o"
+
     $env:CI_BEACON_KEY = "ormk_ci.not-a-real-key.sig"
     & "$PSScriptRoot\..\..\install.ps1" -FromFile $Exe -Callsign N0CALL-10 `
         -AtlasUrl "http://127.0.0.1:$port" -KeyFromEnv CI_BEACON_KEY -Json

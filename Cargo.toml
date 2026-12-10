@@ -1,6 +1,6 @@
 [package]
 name = "openrms-beacon"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85" # edition 2024 needs 1.85; Debian 13 ships 1.85.1
 license = "MIT"

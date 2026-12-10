@@ -10,7 +10,8 @@
 #   sh install.sh --user --version X.Y.Z --callsign N0CALL-10            # no root: user service
 #
 # Own options:
-#   --version V      release to install (default: the latest, via the GitHub API)
+#   --version V      release to install (default: the latest, via the GitHub API; the newest
+#                    pre-release while there is no full release)
 #   --from-file BIN  install this binary instead of downloading (no checksum: you supplied it)
 #   --base-url URL   where releases live (default: GitHub releases of open-rms/openRMS-Beacon);
 #                    the archive is fetched from URL/vV/<asset>
@@ -92,7 +93,11 @@ else
         *) die "no release build for $(uname -m); build from source (see README)" ;;
     esac
     if [ -z "$version" ]; then
-        fetch "https://api.github.com/repos/$repo/releases/latest" "$tmp/latest.json" ||
+        # releases/latest skips pre-releases (404 while there are only those): then the newest
+        # release of any kind. OPENRMS_BEACON_API: another API base (tests).
+        api="${OPENRMS_BEACON_API:-https://api.github.com/repos/$repo}"
+        fetch "$api/releases/latest" "$tmp/latest.json" 2>/dev/null ||
+            fetch "$api/releases?per_page=1" "$tmp/latest.json" ||
             die "couldn't look up the latest release; pass --version"
         version=$(sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
         [ -n "$version" ] || die "couldn't read the latest version; pass --version"

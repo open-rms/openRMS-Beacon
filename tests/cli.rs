@@ -646,6 +646,44 @@ fn install_sh_verifies_the_checksum_then_installs() {
     );
     assert!(!stdout.contains("sh-secret-key") && !stderr.contains("sh-secret-key"));
 
+    // No --version: releases/latest 404s while there are only pre-releases (here: no such
+    // file), so the newest release of any kind ("releases?per_page=1") is used.
+    let api = base.join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(
+        api.join("releases"),
+        format!("[\n  {{\n    \"tag_name\": \"v{ver}\",\n    \"prerelease\": true\n  }}\n]\n"),
+    )
+    .unwrap();
+    let latest = |api_url: String| {
+        Command::new("sh")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+            .args([
+                "--base-url",
+                &url,
+                "--bin-dir",
+                bin.to_str().unwrap(),
+                "--no-service",
+            ])
+            .env("OPENRMS_BEACON_API", api_url)
+            .output()
+            .unwrap()
+    };
+    let out = latest(format!("file://{}", api.display()));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains(&format!("downloading openrms-beacon-{ver}-linux")),
+        "{text}"
+    );
+    let out = latest(format!("file://{}", base.join("no-api").display()));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("couldn't look up the latest release"));
+
     // A tampered archive: refused, the installed binary untouched, nothing new installed.
     std::fs::remove_file(bin.join("openrms-beacon")).unwrap();
     let asset = rel.join(format!("{name}.tar.gz"));

@@ -30,6 +30,9 @@ sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # a binar
 sh install.sh --user --version X.Y.Z --callsign N0CALL-10              # no root: a user service
 ```
 
+Without `--version` it installs the latest release, or the newest pre-release while there is
+no full release yet.
+
 The same installer is built into the binary:
 
 ```
@@ -66,7 +69,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Callsign N0CALL-10 -KeyFil
 powershell -ExecutionPolicy Bypass -File install.ps1 -FromFile .\openrms-beacon.exe -Callsign N0CALL-10   # offline
 ```
 
-`install.ps1` downloads the zip for this machine (`-Gui` for the desktop build, `-Version` to pin),
+`install.ps1` downloads the zip for this machine (`-Gui` for the desktop build, `-Version` to pin; the default
+is the latest release, or the newest pre-release while there is no full release),
 checks it against `sha256sums.txt`, adds `%ProgramFiles%\openrms-beacon` to the machine PATH and
 runs `openrms-beacon service install --yes` with your options: `-Callsign`, `-AtlasUrl`, `-Rigctld`,
 `-Config`, `-KeyFile`, `-KeyFromEnv`, `-NoStart`, `-NoEnable`, `-NoGuiAutostart`, `-DryRun`, `-Json`.

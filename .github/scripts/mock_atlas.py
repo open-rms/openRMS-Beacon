@@ -16,7 +16,12 @@ class Atlas(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/api/v1/me/gateways":
+        # A GitHub API with only pre-releases, for install.ps1's latest-version fallback.
+        if self.path == "/gh/releases/latest":
+            self.reply(404, b'{"message":"Not Found"}')
+        elif self.path.startswith("/gh/releases?"):
+            self.reply(200, b'[{"tag_name":"v9.9.9","prerelease":true}]')
+        elif self.path == "/api/v1/me/gateways":
             self.reply(200, GATEWAYS)
         else:
             self.reply(404, b'{"error":"not_found"}')

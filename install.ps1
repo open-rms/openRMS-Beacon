@@ -21,7 +21,8 @@ doesn't see this session's variables, and the key is never passed on a command l
 #>
 [CmdletBinding()]
 param(
-    # Release to install (default: the latest, via the GitHub API).
+    # Release to install (default: the latest, via the GitHub API; the newest pre-release while
+    # there is no full release).
     [string]$Version = "",
     # Install this program instead of downloading (no checksum: you supplied it).
     [string]$FromFile = "",
@@ -98,11 +99,19 @@ try {
             default { Exit-Install "no release build for $env:PROCESSOR_ARCHITECTURE; build from source (see README)" }
         }
         if (-not $Version) {
+            # releases/latest skips pre-releases (404 while there are only those): then the newest
+            # release of any kind. OPENRMS_BEACON_API: another API base (tests).
+            $api = if ($env:OPENRMS_BEACON_API) { $env:OPENRMS_BEACON_API } else { "https://api.github.com/repos/$repo" }
             try {
-                $Version = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
+                $Version = (Invoke-RestMethod "$api/releases/latest").tag_name
             } catch {
-                Exit-Install "couldn't look up the latest release; pass -Version"
+                try {
+                    $Version = @(Invoke-RestMethod "$api/releases?per_page=1")[0].tag_name
+                } catch {
+                    Exit-Install "couldn't look up the latest release; pass -Version"
+                }
             }
+            if (-not $Version) { Exit-Install "couldn't read the latest version; pass -Version" }
         }
         $Version = $Version.TrimStart("v")
         $kind = if ($Gui) { "openrms-beacon-gui" } else { "openrms-beacon" }
