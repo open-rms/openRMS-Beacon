@@ -13,11 +13,15 @@ mod atlas;
 mod config;
 mod daemon;
 mod detect;
+#[cfg(feature = "gui")]
+mod gui;
 mod ipc;
 mod keys;
 mod rig;
 #[cfg(target_os = "linux")]
 mod service;
+#[cfg(feature = "gui")]
+mod tray;
 #[cfg(feature = "tui")]
 mod tui;
 mod when;
@@ -118,6 +122,12 @@ socket (like status, logs and config; it never reads the key). Screens: Status, 
 Declare state, Config. Works over SSH. When stdout is not a terminal it prints `status` instead."
     )]
     Tui,
+    /// The tray icon: status at a glance, the window, the config and the service (desktop)
+    #[cfg(feature = "gui")]
+    Tray,
+    /// The window: status, channels, log, declare state, config, sign in (desktop)
+    #[cfg(feature = "gui")]
+    Gui,
     /// The running beacon's recent log lines
     Logs {
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -211,7 +221,7 @@ struct InstallArgs {
     enable: bool,
     #[arg(long)]
     no_enable: bool,
-    /// Don't start the tray at login (no GUI build exists yet: accepted, nothing to do)
+    /// Don't start the tray at desktop login (gui builds; the headless build never does)
     #[arg(long)]
     no_gui_autostart: bool,
     /// Print every action, change nothing
@@ -260,6 +270,10 @@ fn main() {
                 status(cli.config, None, None, None, None, false)
             }
         }
+        #[cfg(feature = "gui")]
+        Cmd::Tray => tray::run(cli.config),
+        #[cfg(feature = "gui")]
+        Cmd::Gui => gui::run(cli.config),
         Cmd::Logs { lines } => {
             ctl("logs.tail", json!({"n": lines})).map(|v| print_lines(&v["lines"]))
         }

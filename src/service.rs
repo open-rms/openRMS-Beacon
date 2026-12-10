@@ -10,6 +10,47 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const UNIT: &str = "openrms-beacon.service";
+pub const AUTOSTART: &str = "openrms-beacon-tray.desktop";
+
+/// The XDG autostart entry that starts the tray at desktop login. `hidden`: a per-user entry
+/// that turns a system-wide one off (the XDG autostart spec's override).
+pub fn autostart_entry(bin: &Path, hidden: bool) -> String {
+    // Desktop Entry Exec quoting: inside "...", escape " ` $ and \ with a backslash.
+    let mut q = String::new();
+    for c in bin.display().to_string().chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    format!(
+        "[Desktop Entry]\nType=Application\nName=openRMS Beacon tray\n\
+         Comment=openRMS Beacon status in the system tray\nExec=\"{q}\" tray\n\
+         Icon=network-wireless\nTerminal=false\nCategories=Network;HamRadio;\n\
+         X-GNOME-Autostart-enabled={}\n{}",
+        !hidden,
+        if hidden { "Hidden=true\n" } else { "" }
+    )
+}
+
+/// Installed, enabled at boot, running: the unit as systemd sees it (None: couldn't ask).
+#[cfg(feature = "gui")]
+pub fn unit_state(user: bool) -> (bool, Option<bool>, Option<bool>) {
+    match Layout::new(user, None) {
+        Ok(l) => (
+            l.unit.exists(),
+            probe(&l, "is-enabled"),
+            probe(&l, "is-active"),
+        ),
+        Err(_) => (false, None, None),
+    }
+}
+
+/// Whether this user installed the service as a user unit (`service install --user`).
+#[cfg(feature = "gui")]
+pub fn has_user_unit() -> bool {
+    Layout::new(true, None).is_ok_and(|l| l.unit.exists())
+}
 const USER: &str = "openrms-beacon";
 const SYSTEM_UNIT: &str = include_str!("../packaging/systemd/openrms-beacon.service");
 
@@ -48,6 +89,8 @@ pub struct Layout {
     pub state_dir: Option<PathBuf>,
     pub unit: PathBuf,
     pub polkit: Option<PathBuf>,
+    /// XDG autostart entry for the tray (gui builds): every desktop user, or just you.
+    pub autostart: PathBuf,
 }
 
 impl Layout {
@@ -68,6 +111,7 @@ impl Layout {
                 state_dir: Some("/var/lib/openrms-beacon".into()),
                 unit: format!("/etc/systemd/system/{UNIT}").into(),
                 polkit: Some("/etc/polkit-1/rules.d/50-openrms-beacon.rules".into()),
+                autostart: format!("/etc/xdg/autostart/{AUTOSTART}").into(),
             });
         }
         let env = |k: &str| {
@@ -89,6 +133,7 @@ impl Layout {
             state_dir: None,
             unit: conf.join("systemd/user").join(UNIT),
             polkit: None,
+            autostart: conf.join("autostart").join(AUTOSTART),
         })
     }
 
@@ -479,9 +524,30 @@ pub fn plan_install(o: &Opts, l: &Layout) -> Result<(Vec<Step>, Facts), Refused>
             argv: l.systemctl(&["enable", UNIT]),
         });
     }
-    if o.no_gui_autostart {
+    // Only a gui build starts a tray; the headless build never writes the entry.
+    let entry = autostart_entry(&l.bin, false);
+    if !cfg!(feature = "gui") {
+        if o.no_gui_autostart {
+            f.notes
+                .push("--no-gui-autostart: this build has no tray; nothing to do".into());
+        }
+    } else if o.no_gui_autostart {
         f.notes
-            .push("--no-gui-autostart: there is no GUI build yet; nothing to do".into());
+            .push("--no-gui-autostart: the tray does not start at login".into());
+    } else if read(&l.at(&l.autostart)).as_deref() != Some(entry.as_bytes()) {
+        steps.push(Step::Mkdir {
+            path: l.autostart.parent().unwrap().to_path_buf(),
+            mode: 0o755,
+            owner: if l.user { Owner::Me } else { Owner::Root },
+            strict: false,
+        });
+        steps.push(Step::Write {
+            path: l.autostart.clone(),
+            mode: 0o644,
+            owner: if l.user { Owner::Me } else { Owner::Root },
+            content: entry.into_bytes(),
+            secret: false,
+        });
     }
     let can_start = f.key == "present";
     if !o.no_start && can_start {
@@ -529,6 +595,11 @@ pub fn plan_uninstall(o: &Opts, l: &Layout) -> Vec<Step> {
     }
     if let Some(p) = l.polkit.as_ref().filter(|p| l.at(p).exists()) {
         steps.push(Step::Remove { path: p.clone() });
+    }
+    if l.at(&l.autostart).exists() {
+        steps.push(Step::Remove {
+            path: l.autostart.clone(),
+        });
     }
     if unit_there {
         steps.push(Step::Run {
@@ -974,6 +1045,47 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         mode_of(p).unwrap()
+    }
+
+    #[test]
+    fn autostart_entry_text() {
+        let e = autostart_entry(Path::new("/usr/local/bin/openrms-beacon"), false);
+        assert!(e.starts_with("[Desktop Entry]\nType=Application\n"));
+        assert!(e.contains("\nExec=\"/usr/local/bin/openrms-beacon\" tray\n"));
+        assert!(e.contains("X-GNOME-Autostart-enabled=true\n"));
+        assert!(!e.contains("Hidden"));
+        let h = autostart_entry(Path::new("/opt/my \"odd\" $dir/openrms-beacon"), true);
+        assert!(
+            h.contains("Exec=\"/opt/my \\\"odd\\\" \\$dir/openrms-beacon\" tray"),
+            "{h}"
+        );
+        assert!(h.ends_with("Hidden=true\n"));
+    }
+
+    /// A gui build starts the tray at login for every desktop user unless --no-gui-autostart;
+    /// the headless build never writes the entry. Uninstall removes it.
+    #[test]
+    fn tray_autostart_only_in_gui_builds() {
+        let r = root("autostart");
+        let keyf = r.join("given-key");
+        std::fs::write(&keyf, format!("{KEY}\n")).unwrap();
+        let mut o = opts(&r, Some(&keyf));
+        let l = Layout::new(false, o.root.clone()).unwrap();
+        let writes = |o: &Opts| {
+            plan_install(o, &l)
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .0
+                .iter()
+                .any(|s| matches!(s, Step::Write { path, .. } if path.ends_with(AUTOSTART)))
+        };
+        assert_eq!(writes(&o), cfg!(feature = "gui"));
+        o.no_gui_autostart = true;
+        assert!(!writes(&o));
+        std::fs::create_dir_all(r.join("etc/xdg/autostart")).unwrap();
+        std::fs::write(r.join("etc/xdg/autostart").join(AUTOSTART), "x").unwrap();
+        assert!(plan_uninstall(&o, &l).iter().any(
+            |s| matches!(s, Step::Remove { path } if *path == Path::new("/etc/xdg/autostart").join(AUTOSTART))
+        ));
     }
 
     #[test]
