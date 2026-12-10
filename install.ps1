@@ -8,7 +8,7 @@ The program folder is added to the machine PATH. Never prompts, except for the U
 it is not already running as an administrator.
 
 .EXAMPLE
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.3.0 -Callsign N0CALL-10 -KeyFile .\key.txt
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version X.Y.Z -Callsign N0CALL-10 -KeyFile .\key.txt
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File install.ps1 -FromFile .\openrms-beacon.exe -Callsign N0CALL-10

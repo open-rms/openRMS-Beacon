@@ -25,9 +25,9 @@ anyway**.
 and from Ansible:
 
 ```
-sudo sh install.sh --version 0.3.0 --callsign N0CALL-10 --key-from-env ORMK_KEY
+sudo sh install.sh --version X.Y.Z --callsign N0CALL-10 --key-from-env ORMK_KEY
 sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # a binary you copied
-sh install.sh --user --version 0.3.0 --callsign N0CALL-10              # no root: a user service
+sh install.sh --user --version X.Y.Z --callsign N0CALL-10              # no root: a user service
 ```
 
 The same installer is built into the binary:
@@ -111,8 +111,16 @@ Signing in for the service: in an elevated terminal, `openrms-beacon --config
 "%ProgramData%\openrms-beacon\beacon.toml" login`. The window's sign-in page can do it only when
 the window runs as an administrator, since only administrators can write the key's folder.
 
-Not a service: `openrms-beacon run` in your own session works too (Task Scheduler at log on; see
-`packaging/windows/README.md`); its control file is `%LOCALAPPDATA%\openrms-beacon\ctl`.
+Not a service: `openrms-beacon run` in your own session works too, with the config in
+`%APPDATA%\openrms-beacon\beacon.toml` (start from `beacon.example.toml` in the zip). To start it
+at log on, from a Command Prompt run as administrator:
+
+```
+schtasks /Create /TN "openrms-beacon" /SC ONLOGON /RU "%USERNAME%" /IT /RL LIMITED /TR "\"C:\Program Files\openrms-beacon\openrms-beacon.exe\" run"
+```
+
+Its control file is `%LOCALAPPDATA%\openrms-beacon\ctl`. The zip's `packaging\windows\README.md`
+has more (restart on failure, a log file, hiding the console window).
 
 On a new Windows machine, SmartScreen may warn about the unsigned program (**More info, Run
 anyway**), and Defender may scan it on first run.
@@ -151,7 +159,9 @@ channels](channels.md).
 
 ## Build it yourself
 
-Rust 1.85 or newer (Debian 13's packaged `rustc` works) and a C compiler:
+Download a release's source archive (**Source code (tar.gz)** on its release page) and unpack
+it. You need Rust 1.85 or newer (Debian 13's packaged `rustc` works) and a C compiler. In the
+unpacked folder:
 
 ```
 cargo build --release --locked                     # headless

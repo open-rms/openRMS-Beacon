@@ -12,6 +12,12 @@ pub const MAX_AHEAD_S: u64 = 30 * 86400;
 
 /// Normalise and check `s` against `now` (Unix seconds).
 pub fn until(s: &str, now: u64) -> Result<String, String> {
+    until_capped(s, now).map(|(u, _)| u)
+}
+
+/// `until`, and whether a bare date was capped: the 30th day's end is past Atlas's 30-day
+/// maximum, so a date whose day starts within it ends at now + 30 days instead (true).
+pub fn until_capped(s: &str, now: u64) -> Result<(String, bool), String> {
     let t = parse(s.trim(), now).ok_or_else(|| {
         format!(
             "--until {s:?}: use a date (2026-12-12), a date-time (2026-12-12T18:00, local, or \
@@ -21,10 +27,14 @@ pub fn until(s: &str, now: u64) -> Result<String, String> {
     if t <= now as i64 {
         return Err(format!("--until {s:?} is in the past"));
     }
-    if t > (now + MAX_AHEAD_S) as i64 {
+    let max = (now + MAX_AHEAD_S) as i64;
+    if t > max && s.trim().len() == 10 && t - 86399 <= max {
+        return Ok((utc(max as u64), true));
+    }
+    if t > max {
         return Err(format!("--until {s:?} is more than 30 days ahead"));
     }
-    Ok(utc(t as u64))
+    Ok((utc(t as u64), false))
 }
 
 /// Unix seconds of one of our own UTC timestamps (`...Z`).
@@ -155,6 +165,31 @@ mod tests {
         assert_eq!(
             parse("2025-12-12T18:00", NOW),
             parse("2025-12-12T18:00:00", NOW)
+        );
+    }
+
+    #[test]
+    fn a_date_on_the_30th_day_is_capped() {
+        // NOW + 30 d is 2026-01-08T00:00Z, which falls on the 7th or the 8th local day
+        // depending on the zone: that day ends at the maximum instead of a 400 from Atlas.
+        let capped: Vec<String> = ["2026-01-07", "2026-01-08"]
+            .iter()
+            .filter_map(|d| {
+                until_capped(d, NOW)
+                    .ok()
+                    .filter(|(_, c)| *c)
+                    .map(|(u, _)| u)
+            })
+            .collect();
+        assert_eq!(capped, ["2026-01-08T00:00:00Z"]);
+        assert!(!until_capped("2025-12-20", NOW).unwrap().1);
+        assert!(
+            until_capped("2026-01-10", NOW).is_err(),
+            "a later day is still refused"
+        );
+        assert!(
+            until_capped("2026-01-08T12:00:00Z", NOW).is_err(),
+            "explicit times aren't capped"
         );
     }
 

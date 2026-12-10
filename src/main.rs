@@ -851,9 +851,15 @@ fn status(
         return Ok(());
     };
     let until = until
-        .map(|u| when::until(&u, unix_now()))
+        .map(|u| when::until_capped(&u, unix_now()))
         .transpose()
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)?
+        .map(|(u, capped)| {
+            if capped {
+                println!("note  --until capped to {u}: Atlas allows at most 30 days ahead");
+            }
+            u
+        });
     let (method, mut params) = declare_call(&d, note, until);
     if let Some(n) = node {
         params["node"] = n.into();

@@ -47,9 +47,9 @@ the release's `sha256sums.txt`, installs `/usr/local/bin/openrms-beacon` and run
 `openrms-beacon service install --yes` with your flags. It never prompts.
 
 ```
-sudo sh install.sh --version 0.3.0 --callsign N0CALL-10 --key-from-env ORMK_KEY
+sudo sh install.sh --version X.Y.Z --callsign N0CALL-10 --key-from-env ORMK_KEY
 sudo sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10   # offline: a binary you copied
-sh install.sh --user --version 0.3.0 --callsign N0CALL-10              # no root: a user service
+sh install.sh --user --version X.Y.Z --callsign N0CALL-10              # no root: a user service
 ```
 
 The installer is in the binary, so the same works without the script:

@@ -4,10 +4,10 @@
 #   openrms-beacon service install --yes <your flags>
 # Works unattended (ssh, Ansible): it never prompts.
 #
-#   curl -fsSL <url>/install.sh | sudo sh -s -- --version 0.3.0 --callsign N0CALL-10 \
+#   curl -fsSL <url>/install.sh | sudo sh -s -- --version X.Y.Z --callsign N0CALL-10 \
 #       --key-from-env ORMK_KEY
 #   sh install.sh --from-file ./openrms-beacon --callsign N0CALL-10      # offline / Ansible copy
-#   sh install.sh --user --version 0.3.0 --callsign N0CALL-10            # no root: user service
+#   sh install.sh --user --version X.Y.Z --callsign N0CALL-10            # no root: user service
 #
 # Own options:
 #   --version V      release to install (default: the latest, via the GitHub API)
